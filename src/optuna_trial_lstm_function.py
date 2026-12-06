@@ -25,8 +25,8 @@ with open('validation/healthy_dates.json', 'r') as f:
 parser = argparse.ArgumentParser(
     description = "hard-coded arguments for the lstm hyper-parameter search"
 )
-parser.add_argument('--symbols', nargs='+', default=['BTC-USD'], help='List of symbols to fetch data for')
-parser.add_argument('--input_study_features', nargs='+', default=['Returns'], help='List of features to use in the study')
+parser.add_argument('--symbols', nargs='+', default=['BTCUSDT'], help='List of symbols to fetch data for')
+parser.add_argument('--input_study_features', nargs='+', default=['Log_Returns'], help='List of features to use in the study')
 parser.add_argument('--device' , type=str, default='cuda', help='Device to use for training (e.g., "cuda" or "cpu")')
 parser.add_argument('--used_optimizer', type=str, default='adam', 
                     help='Optimizer to use for training (e.g., "adam" or "sgd")')

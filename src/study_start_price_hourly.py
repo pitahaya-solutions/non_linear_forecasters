@@ -1,16 +1,24 @@
 import os
 
 import optuna
+import argparse
+
+parser = argparse.ArgumentParser()
+parser.add_argument('--symbols', type=str, nargs='+', default=['BTCUSDT'])
+parser.add_argument('--target', type=str, default='Close')
+parser.add_argument('--storage', type = str, default='sqlite:///mydb_lstm_crypto_raw_GP_1h.db')
+
+SYMBOLS = parser.parse_args().symbols
+TARGET = parser.parse_args().target
 
 
-
-
-storage_name = "sqlite:///mydb_lstm_crypto_raw_GP_1h_w_lag.db"
+study_name = f'lstm_cryptoraw_study_PeriodicMaternKernel_1h_{SYMBOLS[0]}_{TARGET}'
+storage_name = parser.parse_args().storage
 
 
 study = optuna.create_study(
     directions=["minimize"],
-    study_name="lstm_cryptoraw_study_PeriodicMaternKernel",
+    study_name=study_name,
     storage=storage_name,
     load_if_exists=True,
 )

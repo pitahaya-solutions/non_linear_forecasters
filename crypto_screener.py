@@ -14,7 +14,39 @@ import math
 from pathlib import Path
 from statistics import pstdev
 
-from src.binance_data_collector import BinanceDataCollector
+import requests
+
+from src.binance_data_collector import BinanceDataCollector, NoDataCollectedError
+
+
+def spot_usdt_markets(exchange_info: dict) -> dict[str, dict]:
+    """Index active USDT spot markets by Binance symbol."""
+    return {
+        market["symbol"]: market
+        for market in exchange_info.get("symbols", [])
+        if market.get("quoteAsset") == "USDT"
+        and market.get("status") == "TRADING"
+        and market.get("isSpotTradingAllowed") is True
+    }
+
+
+def liquid_spot_candidates(exchange_info: dict, tickers: list[dict], limit: int) -> list[str]:
+    """Return active, non-leveraged USDT spot symbols ordered by 24-hour volume."""
+    markets = spot_usdt_markets(exchange_info)
+    candidates = sorted(
+        (
+            ticker for ticker in tickers
+            if ticker.get("symbol") in markets
+            and not any(
+                markets[ticker["symbol"]].get("baseAsset", "").endswith(token)
+                for token in ("UP", "DOWN", "BULL", "BEAR")
+            )
+            and float(ticker.get("quoteVolume") or 0) > 0
+        ),
+        key=lambda ticker: float(ticker.get("quoteVolume") or 0),
+        reverse=True,
+    )
+    return [ticker["symbol"] for ticker in candidates[:limit]]
 
 
 def clamp(value: float, low: float = 0, high: float = 100) -> float:
@@ -87,12 +119,12 @@ def score(metrics: dict[str, float], min_quote_volume: float) -> tuple[float, li
     if metrics["volatility_pct"] > 150:
         flags.append("very high volatility")
     if metrics["max_drawdown_pct"] < -80:
-        flags.append("more than 80% drawdown")
+        flags.append("more than 80\% drawdown")
     return result, flags
 
 
 def main() -> None:
-    parser = argparse.ArgumentParser(description="Rank liquid Binance USDT pairs for research; not investment advice.")
+    parser = argparse.ArgumentParser(description="Rank liquid Binance spot USDT pairs for research; not investment advice.")
     parser.add_argument("--limit", type=int, default=20, help="number of most liquid USDT pairs to inspect (default: 20)")
     parser.add_argument("--days", type=int, default=90, help="price-history window in days (default: 90)")
     parser.add_argument("--cvar-confidence", type=float, default=0.95, help="historical CVaR confidence level (default: 0.95)")
@@ -108,25 +140,23 @@ def main() -> None:
         parser.error("--min-quote-volume must be positive")
 
     collector = BinanceDataCollector(data_dir=args.data_dir)
-    tickers = collector.get_24hr_ticker()
-    candidates = sorted(
-        (
-            ticker for ticker in tickers
-            if ticker.get("symbol", "").endswith("USDT")
-            and not any(token in ticker["symbol"] for token in ("UP", "DOWN", "BULL", "BEAR"))
-            and float(ticker.get("quoteVolume") or 0) > 0
-        ),
-        key=lambda ticker: float(ticker.get("quoteVolume") or 0),
-        reverse=True,
-    )[:args.limit]
+    try:
+        spot_markets = spot_usdt_markets(collector.get_exchange_info())
+        tickers = collector.get_24hr_ticker()
+    except requests.exceptions.RequestException as error:
+        parser.exit(1, f"Binance API request failed: {error}\n")
+
+    candidates = liquid_spot_candidates({"symbols": list(spot_markets.values())}, tickers, args.limit)
     rows = []
-    for ticker in candidates:
-        symbol = ticker["symbol"]
+    for symbol in candidates:
         try:
             metrics = history_metrics(collector, symbol, args.days, args.cvar_confidence)
             research_score, flags = score(metrics, args.min_quote_volume)
             rows.append({
-                "rank": "", "symbol": symbol, "quote_asset": "USDT",
+                "rank": "", "instrument_type": "spot",
+                "symbol": symbol,
+                "base_asset": spot_markets[symbol]["baseAsset"],
+                "quote_asset": spot_markets[symbol]["quoteAsset"],
                 "research_score_0_100": round(research_score, 1),
                 "average_daily_quote_volume_usdt": round(metrics["average_daily_quote_volume"], 2),
                 "latest_quote_volume_usdt": round(metrics["latest_quote_volume"], 2),
@@ -136,13 +166,19 @@ def main() -> None:
                 "historical_cvar_pct": round(metrics["cvar_pct"], 2),
                 "flags": "; ".join(flags) or "none",
             })
-        except RuntimeError as error:
+        except (RuntimeError, NoDataCollectedError) as error:
             print(f"Skipping {symbol}: {error}")
+        except requests.exceptions.RequestException as error:
+            print(f"Skipping {symbol}: Binance API request failed: {error}")
 
     rows.sort(key=lambda row: row["research_score_0_100"], reverse=True)
     for rank, row in enumerate(rows, start=1):
         row["rank"] = rank
-    fields = list(rows[0]) if rows else ["rank", "name", "symbol"]
+    fields = (
+        list(rows[0])
+        if rows
+        else ["rank", "instrument_type", "base_asset", "symbol", "quote_asset"]
+    )
     out_path = Path(args.out)
     with out_path.open("w", newline="", encoding="utf-8") as file:
         writer = csv.DictWriter(file, fieldnames=fields)

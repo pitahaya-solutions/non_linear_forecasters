@@ -21,6 +21,30 @@ warnings.filterwarnings('ignore')
 logging.basicConfig(level=logging.INFO)
 
 
+def calendar_end(value):
+    """Treat date-only split ends as inclusive calendar days."""
+    end = pd.Timestamp(value)
+    if len(str(value)) == 10:
+        end += pd.Timedelta(days=1) - pd.Timedelta(nanoseconds=1)
+    return end
+
+
+def hourly_date_splits(dates):
+    """Validate consecutive UTC date splits and return inclusive hourly bounds."""
+    bounds = []
+    for split in ("train", "validation", "test"):
+        start = pd.Timestamp(dates[split]["start"])
+        end = calendar_end(dates[split]["end"])
+        if start.tzinfo is not None or end.tzinfo is not None:
+            raise ValueError("Date configuration must use timezone-naive UTC dates")
+        if start != start.floor("h") or start > end:
+            raise ValueError(f"Invalid {split} date range")
+        bounds.append((start, end.floor("h")))
+    if any(bounds[i][1] + pd.Timedelta(hours=1) != bounds[i + 1][0] for i in range(2)):
+        raise ValueError("Train, validation and test periods must be consecutive")
+    return bounds
+
+
 class DataPreprocessor:
     """
     Simple DataFrame-based preprocessor for cryptocurrency LSTM models.
@@ -102,6 +126,38 @@ class DataPreprocessor:
         
         logging.info(f"Added volatility features")
         return data
+
+    def pivot_according_to_symbol(self, df: pd.DataFrame) -> pd.DataFrame:
+        """
+        Pivot the DataFrame according to the 'Symbol' column.
+        
+        Args:
+            df (pd.DataFrame): DataFrame with a 'Symbol' column
+            
+        Returns:
+            pd.DataFrame: Pivoted DataFrame with symbols as columns
+        """
+        logging.info("Pivoting DataFrame according to symbol...")
+        return df.pivot(index='Date', columns = 'Symbol').swaplevel(axis=1)
+
+    def prepare_multivariate_prices(self, data, symbols, start, end):
+        """Align hourly Close prices, preserving missing observations as NaN."""
+        if len(symbols) < 2 or len(set(symbols)) != len(symbols):
+            raise ValueError("Provide at least two distinct symbols")
+        if not {"Date", "Symbol", "Close"}.issubset(data.columns):
+            raise ValueError("Input data must contain Date, Symbol and Close columns")
+        data = data.loc[data["Symbol"].isin(symbols), ["Date", "Symbol", "Close"]].copy()
+        data["Date"] = pd.to_datetime(data["Date"], utc=True).dt.tz_localize(None)
+        data = data.loc[data["Date"].between(pd.Timestamp(start), pd.Timestamp(end))]
+        if data.duplicated(["Date", "Symbol"]).any():
+            raise ValueError("Duplicate symbol/timestamp observations")
+        if (data["Date"].dt.floor("h") != data["Date"]).any():
+            raise ValueError("All timestamps must be aligned to whole UTC hours")
+        data["Close"] = pd.to_numeric(data["Close"], errors="raise")
+        if not np.isfinite(data["Close"]).all() or (data["Close"] <= 0).any():
+            raise ValueError("Close prices must be finite and positive")
+        prices = data.pivot(index="Date", columns="Symbol", values="Close")
+        return prices.reindex(index=pd.date_range(start, end, freq="h"), columns=symbols)
     
     def calculate_technical_indicators(self, df: pd.DataFrame) -> pd.DataFrame:
         """
@@ -287,59 +343,83 @@ class DataPreprocessor:
         return data
 
     def create_sequences(
-        self, 
-        data: pd.DataFrame, 
-        symbol: str,
+        self,
+        data: pd.DataFrame,
+        symbol,
         sequence_length: int = 30,
         target_col: str = 'Volatility_20d',
         prediction_horizon: int = 1,
-        input_study_features = None
+        input_study_features = None,
+        expected_interval = None
     ) -> Tuple[np.ndarray, np.ndarray, np.ndarray]:
         """
-        Create LSTM sequences for a single symbol.
-        
+        Create LSTM sequences for one symbol or for several symbols at once.
+
+        One symbol (str):
+            X: (N, sequence_length, n_features), y: (N,)
+        Several symbols (list of str): symbols are aligned on Date (only the
+        timestamps present for ALL symbols are used) and share the same window:
+            X: (N, sequence_length, n_symbols * n_features)
+               columns are symbol-major: [S1_f1, S1_f2, ..., S2_f1, S2_f2, ...]
+            y: (N, n_symbols)  target_col of each symbol, in the order given
+
         Args:
             data (pd.DataFrame): Processed data
-            symbol (str): Symbol to process
+            symbol (str | List[str]): Symbol(s) to process
             sequence_length (int): Length of input sequences
             target_col (str): Target column
             prediction_horizon (int): Steps ahead to predict
             input_study_features (List[str], optional): List of feature to include in matrixes
- 
+
         Returns:
             Tuple[np.ndarray, np.ndarray, np.ndarray]: X sequences, y targets, target dates
         """
-        symbol_data = data[data['Symbol'] == symbol].copy().sort_values('Date')
-        
-        if len(symbol_data) < sequence_length + prediction_horizon:
-            return np.array([]), np.array([]), np.array([])
-        
+        symbols = [symbol] if isinstance(symbol, str) else list(symbol)
+        feats = list(self.feature_columns if input_study_features is None else input_study_features)
 
         logging.info(f'Using the following {target_col}')
         # Get features, target, and dates
-        if input_study_features is None:
-            X_data = symbol_data[self.feature_columns].values
+        if len(symbols) == 1:
+            symbol_data = data[data['Symbol'] == symbols[0]].copy().sort_values('Date')
+            X_data = symbol_data[feats].values
+            y_data = symbol_data[target_col].values
+            date_data = symbol_data['Date'].values
         else:
-            X_data = symbol_data[input_study_features].values
-        y_data = symbol_data[target_col].values
-        date_data = symbol_data['Date'].values
-        
+            # Wide layout: one block of columns per symbol, aligned on Date
+            per_symbol = {
+                sym: data[data['Symbol'] == sym].drop_duplicates('Date').set_index('Date').sort_index()
+                for sym in symbols
+            }
+            if any(d.empty for d in per_symbol.values()):
+                return np.array([]), np.array([]), np.array([])
+            wide_x = pd.concat({sym: d[feats] for sym, d in per_symbol.items()}, axis=1, join='inner')
+            wide_y = pd.concat({sym: d[[target_col]] for sym, d in per_symbol.items()}, axis=1, join='inner')
+            X_data = wide_x.values            # (T, n_symbols * n_features)
+            y_data = wide_y.values            # (T, n_symbols)
+            date_data = wide_x.index.values
+
+        if len(X_data) < sequence_length + prediction_horizon:
+            return np.array([]), np.array([]), np.array([])
+
         sequences = []
         targets = []
         target_dates = []
-        
+
         for i in range(len(X_data) - sequence_length - prediction_horizon + 1):
             seq = X_data[i:i + sequence_length]
             target_idx = i + sequence_length + prediction_horizon - 1
             target = y_data[target_idx]
-            
-            if not (np.isnan(seq).any() or np.isnan(target)):
+
+            continuous = expected_interval is None or np.all(
+                np.diff(date_data[i:target_idx + 1]) == pd.Timedelta(expected_interval).to_timedelta64()
+            )
+            if continuous and not (np.isnan(seq).any() or np.isnan(target).any()):
                 sequences.append(seq)
                 targets.append(target)
                 # The date the target value corresponds to - used for
                 # calendar-based (rather than ratio-based) train/val/test splits
                 target_dates.append(date_data[target_idx])
-        
+
         return np.array(sequences), np.array(targets), np.array(target_dates)
         
     
@@ -360,6 +440,24 @@ class DataPreprocessor:
             raise ValueError(f"Unknown scaler type: {scaler}. Choose from 'minmax', 'standardization', or 'robust'.")
         return returned_df
 
+    def scale_for_date_splits(self, df, features, train_dates):
+        """Fit MinMax scaling on training rows and transform all rows."""
+        dates = pd.to_datetime(df.index.get_level_values('Date'))
+        mask = (dates >= pd.Timestamp(train_dates['start'])) & (dates <= calendar_end(train_dates['end']))
+        training = df.loc[mask, features].dropna()
+        if training.empty:
+            raise ValueError("No complete training rows available for scaling")
+        self.scaler_used = MinMaxScaler().set_output(transform='pandas')
+        self.scaler_used.fit(training)
+        return self.scaler_used.transform(df[features])
+
+    def remove_gap_returns(self, df, interval):
+        """Invalidate returns calculated across missing observation intervals."""
+        df = df.copy()
+        gap = df.groupby('Symbol')['Date'].diff() != pd.Timedelta(interval)
+        df.loc[gap, 'Log_Returns'] = np.nan
+        return df
+
     def prepare_lstm_data(
         self,
         data: pd.DataFrame,
@@ -371,11 +469,13 @@ class DataPreprocessor:
         test_size: float = 0.2,
         validation_size: float = 0.1,
         warn_if_unscaled: bool = True,
-        input_study_features: Optional[List[str]] = None
+        input_study_features: Optional[List[str]] = None,
+        expected_interval: Optional[str] = None,
+        drop_unavailable_features: bool = True
     ) -> Dict[str, np.ndarray]:
         """
         Transform processed tabular data into LSTM matrix structure.
- 
+
         Splitting can be done in two ways:
           1. Calendar-based (recommended): pass `date_splits`, a dict shaped like
              {"train": {"start": "2025-07-06", "end": "2026-01-05"},
@@ -388,7 +488,7 @@ class DataPreprocessor:
              dropped upstream for NaNs/lag warm-up.
           2. Ratio-based (legacy/fallback): if `date_splits` is None, falls
              back to the old contiguous test_size/validation_size split.
- 
+
         Feature scaling is NOT performed by this function. If your features
         look unscaled (raw prices, volume, etc. next to ratios/percentages),
         a warning is logged telling you to scale beforehand - use this
@@ -396,7 +496,15 @@ class DataPreprocessor:
         `prepare_lstm_data`, or scale X_train/X_val/X_test yourself after.
         Scaling is intentionally left external so nothing here can leak
         val/test statistics into a scaler without you knowing about it.
- 
+
+        Layout:
+          - several symbols: all symbols share the same window (aligned on Date).
+              X: (N, sequence_length, n_symbols * n_features)   columns symbol-major,
+                 e.g. ['BTC__Close', 'ETH__Close'] (see 'feature_columns')
+              y: (N, n_symbols)   target_col of each symbol, in the order of `symbols`
+          - a single symbol:
+              X: (N, sequence_length, n_features),  y: (N,)
+
         Returns a dictionary with:
             - X_train, y_train, dates_train
             - X_val, y_val, dates_val
@@ -410,10 +518,10 @@ class DataPreprocessor:
                 raise ValueError("validation_size must be in [0, 1)")
             if test_size + validation_size >= 1:
                 raise ValueError("test_size + validation_size must be < 1")
- 
+
         working_data = data.copy()
         working_data['Date'] = pd.to_datetime(working_data['Date'])
- 
+
         # Ensure feature list exists
         if input_study_features is None:
             if not self.feature_columns:
@@ -425,66 +533,118 @@ class DataPreprocessor:
             selected_features = self.feature_columns
         else:
             selected_features = input_study_features
- 
+
         missing_features = [col for col in selected_features if col not in working_data.columns]
         if missing_features:
             raise ValueError(f"Missing feature columns: {missing_features}")
         if target_col not in working_data.columns:
             raise ValueError(f"Target column '{target_col}' not found in data")
- 
-        # Build RAW (unscaled) sequences per symbol, keeping the target date
-        # of each sequence so we can split on calendar boundaries later.
-        X_parts, y_parts, date_parts = [], [], []
-        used_symbols = []
- 
-        for symbol in symbols:
-            X_symbol, y_symbol, dates_symbol = self.create_sequences(
+
+        # Any window containing a NaN is discarded. If a feature is entirely NaN
+        # for ONE symbol, that symbol would silently vanish (or, in the wide
+        # layout, no window would survive at all). Detect it up front.
+        sym_df = working_data.loc[working_data['Symbol'].isin(symbols), ['Symbol'] + list(selected_features)]
+        all_nan = sym_df[list(selected_features)].isna().groupby(sym_df['Symbol'].values).all()
+        unavailable = [c for c in selected_features if c in all_nan.columns and all_nan[c].any()]
+        if unavailable:
+            culprits = {c: all_nan.index[all_nan[c]].tolist() for c in unavailable}
+            if not drop_unavailable_features:
+                raise ValueError(f"Features entirely NaN for some symbols: {culprits}")
+            logging.warning(
+                "Dropping features that are entirely NaN for at least one symbol "
+                f"(otherwise that symbol yields 0 sequences): {culprits}"
+            )
+            selected_features = [c for c in selected_features if c not in unavailable]
+            if not selected_features:
+                raise ValueError("No features left after removing unavailable ones")
+
+        # Build RAW (unscaled) sequences, keeping the target date of each
+        # sequence so we can split on calendar boundaries later.
+        if len(symbols) > 1:
+            # SEVERAL SYMBOLS -> WIDE layout: all symbols in the same window.
+            #   X: (N, sequence_length, n_symbols * n_features), y: (N, n_symbols)
+            X, y, dates = self.create_sequences(
                 working_data,
-                symbol=symbol,
+                symbol=list(symbols),
                 sequence_length=sequence_length,
                 target_col=target_col,
                 prediction_horizon=prediction_horizon,
-                input_study_features=selected_features
+                input_study_features=selected_features,
+                expected_interval=expected_interval
             )
- 
-            if len(X_symbol) > 0:
-                X_parts.append(X_symbol)
-                y_parts.append(y_symbol)
-                date_parts.append(dates_symbol)
-                used_symbols.append(symbol)
- 
-        if not X_parts:
-            raise ValueError(
-                "No valid LSTM sequences were generated. "
-                "Check sequence_length, prediction_horizon, and available rows per symbol."
-            )
- 
-        X = np.concatenate(X_parts, axis=0)
-        y = np.concatenate(y_parts, axis=0)
-        dates = np.concatenate(date_parts, axis=0)
- 
-        # Sort everything chronologically by target date (symbols get
-        # interleaved together, which is fine/expected for LSTM training).
+            feature_names = [f"{sym}__{f}" for sym in symbols for f in selected_features]
+            if len(X) == 0:
+                raise ValueError(
+                    "No valid multi-symbol sequences were generated. Check that all symbols share "
+                    "timestamps, have no NaNs in the window, and that expected_interval matches the data."
+                )
+            sequence_symbols = np.full(len(dates), '+'.join(symbols))
+            used_symbols = list(symbols)
+        else:
+            # SINGLE SYMBOL -> X: (N, sequence_length, n_features), y: (N,)
+            feature_names = list(selected_features)
+            X_parts, y_parts, date_parts, symbol_parts = [], [], [], []
+            used_symbols = []
+
+            for symbol in symbols:
+                X_symbol, y_symbol, dates_symbol = self.create_sequences(
+                    working_data,
+                    symbol=symbol,
+                    sequence_length=sequence_length,
+                    target_col=target_col,
+                    prediction_horizon=prediction_horizon,
+                    input_study_features=selected_features,
+                    expected_interval=expected_interval
+                )
+
+                if len(X_symbol) == 0:
+                    n_rows = int((working_data['Symbol'] == symbol).sum())
+                    logging.warning(
+                        f"Symbol '{symbol}' produced 0 sequences "
+                        f"({n_rows} rows in data; need > sequence_length + prediction_horizon "
+                        f"= {sequence_length + prediction_horizon}, and no NaNs/gaps inside windows). "
+                        "It is being skipped."
+                    )
+                if len(X_symbol) > 0:
+                    X_parts.append(X_symbol)
+                    y_parts.append(y_symbol)
+                    date_parts.append(dates_symbol)
+                    symbol_parts.append(np.full(len(dates_symbol), symbol))
+                    used_symbols.append(symbol)
+
+            if not X_parts:
+                raise ValueError(
+                    "No valid LSTM sequences were generated. "
+                    "Check sequence_length, prediction_horizon, and available rows per symbol."
+                )
+
+            X = np.concatenate(X_parts, axis=0)
+            y = np.concatenate(y_parts, axis=0)
+            dates = np.concatenate(date_parts, axis=0)
+            sequence_symbols = np.concatenate(symbol_parts, axis=0)
+
+        # Sort everything chronologically by target date
         order = np.argsort(dates)
-        X, y, dates = X[order], y[order], dates[order]
- 
+        X, y, dates, sequence_symbols = X[order], y[order], dates[order], sequence_symbols[order]
+
         if date_splits is not None:
             train_start = pd.Timestamp(date_splits['train']['start'])
-            train_end = pd.Timestamp(date_splits['train']['end'])
+            train_end = calendar_end(date_splits['train']['end'])
             val_start = pd.Timestamp(date_splits['validation']['start'])
-            val_end = pd.Timestamp(date_splits['validation']['end'])
+            val_end = calendar_end(date_splits['validation']['end'])
             test_start = pd.Timestamp(date_splits['test']['start'])
-            test_end = pd.Timestamp(date_splits['test']['end'])
- 
+            test_end = calendar_end(date_splits['test']['end'])
+
             dates_ts = pd.to_datetime(dates)
             train_mask = (dates_ts >= train_start) & (dates_ts <= train_end)
             val_mask = (dates_ts >= val_start) & (dates_ts <= val_end)
             test_mask = (dates_ts >= test_start) & (dates_ts <= test_end)
- 
+
             X_train, y_train, dates_train = X[train_mask], y[train_mask], dates[train_mask]
             X_val, y_val, dates_val = X[val_mask], y[val_mask], dates[val_mask]
             X_test, y_test, dates_test = X[test_mask], y[test_mask], dates[test_mask]
- 
+            symbols_train, symbols_val, symbols_test = sequence_symbols[train_mask], sequence_symbols[val_mask], sequence_symbols[test_mask]
+
             if len(X_train) == 0:
                 raise ValueError(
                     f"No sequences fall inside the train date range "
@@ -499,31 +659,34 @@ class DataPreprocessor:
             n_test = int(n_samples * test_size)
             n_val = int(n_samples * validation_size)
             n_train = n_samples - n_test - n_val
- 
+
             if n_train <= 0:
                 raise ValueError("Not enough samples left for training after split")
- 
+
             X_train, y_train, dates_train = X[:n_train], y[:n_train], dates[:n_train]
             X_val, y_val, dates_val = X[n_train:n_train + n_val], y[n_train:n_train + n_val], dates[n_train:n_train + n_val]
             X_test, y_test, dates_test = X[n_train + n_val:], y[n_train + n_val:], dates[n_train + n_val:]
- 
+            symbols_train = sequence_symbols[:n_train]
+            symbols_val = sequence_symbols[n_train:n_train + n_val]
+            symbols_test = sequence_symbols[n_train + n_val:]
+
         # This function no longer scales features itself - it only warns if
         # your data looks unscaled, so you can catch it before training.
         # Use self.scale_features(df, scaler='standardization'/'minmax') on
         # your DataFrame beforehand, or scale X_train/X_val/X_test yourself
         # after this returns (fit on train only to avoid leakage).
         if warn_if_unscaled and len(X_train) > 0:
-            n_features = len(selected_features)
+            n_features = X_train.shape[-1]
             X_train_flat = X_train.reshape(-1, n_features)
             feature_means = np.nanmean(X_train_flat, axis=0)
             feature_stds = np.nanstd(X_train_flat, axis=0)
- 
+
             # Rough heuristic: standardized data has mean~0, std~1 per feature.
             # Flag features that are way outside that range.
             unscaled_mask = (np.abs(feature_means) > 3) | (feature_stds > 10) | (feature_stds < 1e-6)
             if unscaled_mask.any():
                 offending = [
-                    selected_features[i] for i in np.where(unscaled_mask)[0]
+                    feature_names[i] for i in np.where(unscaled_mask)[0]
                 ][:10]  # cap the list so the warning stays readable
                 logging.warning(
                     " X_train does not look scaled (mean/std far from 0/1) "
@@ -545,18 +708,21 @@ class DataPreprocessor:
         logging.info(f"   X_test:  {X_test.shape}, y_test:  {y_test.shape}")
         if len(dates_test) > 0:
             logging.info(f"   test dates:       {pd.to_datetime(dates_test).min().date()} to {pd.to_datetime(dates_test).max().date()}")
- 
+
         return {
             'X_train': X_train,
             'y_train': y_train,
             'dates_train': dates_train,
+            'symbols_train': symbols_train,
             'X_val': X_val,
             'y_val': y_val,
             'dates_val': dates_val,
+            'symbols_val': symbols_val,
             'X_test': X_test,
             'y_test': y_test,
             'dates_test': dates_test,
-            'feature_columns': selected_features,
+            'symbols_test': symbols_test,
+            'feature_columns': feature_names,
             'target_col': target_col,
             'sequence_length': sequence_length,
             'prediction_horizon': prediction_horizon,
