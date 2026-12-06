@@ -5,7 +5,7 @@ import torch
 import torch.nn as nn
 import torch.optim as optim
 from torch.utils.data import DataLoader, TensorDataset
-import torch.nn.functional as F
+from sklearn.metrics import mean_absolute_error, mean_squared_error
 from gpytorch.likelihoods import likelihood
 from gpytorch.mlls import VariationalELBO
 import json
@@ -26,11 +26,11 @@ def compute_prediction_metrics(y_true: torch.Tensor, y_pred: torch.Tensor):
     Returns:
         tuple: (mse, mae)
     """
-    y_true = y_true.detach().flatten().double()
-    y_pred = y_pred.detach().flatten().double()
+    y_true = y_true.detach().flatten().double().cpu().numpy()
+    y_pred = y_pred.detach().flatten().double().cpu().numpy()
  
-    mse = F.mse_loss(y_pred, y_true).item()
-    mae = F.l1_loss(y_pred, y_true).item()
+    mse = float(mean_squared_error(y_true, y_pred))
+    mae = float(mean_absolute_error(y_true, y_pred))
  
     return mse, mae
 

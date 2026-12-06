@@ -32,7 +32,7 @@ with open('lstm_only_best_params.json', 'r') as f:
 parser = argparse.ArgumentParser(
     description = "hard-coded arguments for the lstm hyper-parameter search"
 )
-parser.add_argument('--symbols', nargs='+', default=['BTC-USD'], help='List of symbols to fetch data for')
+parser.add_argument('--symbols', nargs='+', default=['BTCUSDT'], help='List of symbols to fetch data for')
 parser.add_argument('--input_study_features', nargs='+', 
                     default=['Log_Returns'], help='List of features to use in the study')
 parser.add_argument('--device' , type=str, default='cuda', 

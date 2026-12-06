@@ -10,6 +10,7 @@ each training fold, so a configuration cannot pass by relying on future data.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import warnings
 from dataclasses import dataclass
@@ -29,6 +30,7 @@ from src.classical_models import (
     SARIMA,
     ExponentialSmoothingModel,
     MovingAverage,
+    VectorAutoregression,
     fractional_difference,
 )
 
@@ -158,6 +160,7 @@ def build_model(model_name: str, params: Dict[str, Any]) -> Any:
         "sarfima": SARFIMA,
         "garch": GARCH,
         "aparch": APARCH,
+        "var": VectorAutoregression,
     }
     if "_" in model_name:
         mean_model, volatility_model = model_name.split("_", 1)
@@ -312,8 +315,152 @@ def calendar_validation_origins(
     return [int(validation_positions[offset]) for offset in origin_offsets]
 
 
+def search_var_model(
+    prices: pd.DataFrame,
+    *,
+    origins: Sequence[int],
+    horizon: int = 1,
+    max_lag: int = 5,
+    trials: int = 50,
+    storage: Optional[str] = None,
+    study_name: Optional[str] = None,
+) -> Any:
+    """Search VAR lags on expanding validation folds, pruning failed diagnostics."""
+    import optuna
+
+    if max_lag < 1 or horizon < 1 or trials < 1 or not origins:
+        raise ValueError("max_lag, horizon, trials and the number of origins must be positive")
+    if any(origin < 24 or origin + horizon > len(prices) for origin in origins):
+        raise ValueError("Validation origins must leave enough training and validation data")
+    signature = hashlib.sha256(
+        pd.util.hash_pandas_object(prices, index=True).to_numpy().tobytes()
+        + repr((list(prices.columns), list(origins), horizon, max_lag)).encode()
+    ).hexdigest()
+    study = optuna.create_study(
+        study_name=study_name,
+        storage=storage,
+        load_if_exists=storage is not None,
+        direction="minimize",
+        sampler=optuna.samplers.TPESampler(seed=42),
+    )
+    existing_signature = study.user_attrs.get("var_search_signature")
+    if existing_signature is None:
+        if study.trials:
+            raise ValueError("Cannot reuse a non-VAR or unsigned study")
+        study.set_user_attr("var_search_signature", signature)
+    elif existing_signature != signature:
+        raise ValueError("Existing study uses different data or VAR search settings")
+
+    def objective(trial: Any) -> float:
+        lag = trial.suggest_int("lag", 1, max_lag)
+        errors = []
+        reports = []
+        for origin in origins:
+            history = prices.iloc[:origin]
+            returns = np.log(history).diff().dropna()
+            checks: Dict[str, Any] = {}
+            try:
+                checks["stationarity_adf_pvalues"] = {
+                    symbol: _adf_pvalue(returns[symbol]) for symbol in returns.columns
+                }
+                if any(
+                    not np.isfinite(value) or value >= 0.05
+                    for value in checks["stationarity_adf_pvalues"].values()
+                ):
+                    trial.set_user_attr("assumption_failure", checks)
+                    raise optuna.TrialPruned("return stationarity test failed")
+                model = build_model("var", {"lag": lag}).fit(history)
+                checks["stable"] = bool(model._fit.is_stable())
+                checks["residual_whiteness_pvalue"] = float(
+                    model._fit.test_whiteness(nlags=max(10, lag + 1)).pvalue
+                )
+            except (ValueError, np.linalg.LinAlgError, OverflowError) as error:
+                trial.set_user_attr("assumption_failure", {**checks, "error": str(error)})
+                raise optuna.TrialPruned("VAR fit or diagnostic failed") from error
+            reports.append(checks)
+            if (
+                not checks["stable"]
+                or not np.isfinite(checks["residual_whiteness_pvalue"])
+                or checks["residual_whiteness_pvalue"] < 0.05
+            ):
+                trial.set_user_attr("assumption_failure", checks)
+                raise optuna.TrialPruned("VAR stability or residual whiteness test failed")
+            prediction = model.forecast(horizon).mean.to_numpy()
+            actual = prices.iloc[origin:origin + horizon].to_numpy()
+            errors.append(np.mean(np.abs(prediction - actual) / actual))
+        trial.set_user_attr("assumption_reports", reports)
+        return float(np.mean(errors))
+
+    study.optimize(objective, n_trials=trials)
+    if not any(trial.state == optuna.trial.TrialState.COMPLETE for trial in study.trials):
+        raise ValueError("No VAR lag passed the validation-fold assumption checks; inspect the study trials")
+    return study
+
+
+def run_var_experiment(
+    prices: pd.DataFrame,
+    dates: Sequence[tuple],
+    *,
+    max_lag: int,
+    horizon: int,
+    folds: int,
+    trials: int,
+    storage: Optional[str] = None,
+    study_name: Optional[str] = None,
+) -> tuple:
+    """Search, refit on train and validation, and evaluate a VAR on test."""
+    if max_lag < 1 or horizon < 1 or folds < 1 or trials < 1:
+        raise ValueError("max-lag, horizon, folds and trials must be positive")
+    if len(prices.columns) < 2 or not prices.columns.is_unique:
+        raise ValueError("VAR requires at least two distinct series")
+    train, validation, test = dates
+    expected_index = pd.date_range(train[0], test[1], freq="h")
+    if not prices.index.equals(expected_index):
+        raise ValueError("Price index must cover the configured hourly periods without gaps")
+    if prices.isna().any().any():
+        raise ValueError("Hourly price history has missing timestamps or symbols")
+    if not np.isfinite(prices.to_numpy()).all() or (prices <= 0).any().any():
+        raise ValueError("Close prices must be finite and positive")
+    val_positions = np.flatnonzero((prices.index >= validation[0]) & (prices.index <= validation[1]))
+    test_positions = np.flatnonzero((prices.index >= test[0]) & (prices.index <= test[1]))
+    if len(val_positions) < horizon * folds or len(test_positions) < horizon:
+        raise ValueError("Validation or test window is too short for the requested horizon and folds")
+    origins = val_positions[np.linspace(0, len(val_positions) - horizon, folds, dtype=int)]
+    test_origin = int(test_positions[0])
+    study = search_classical_model(
+        prices.iloc[:test_origin], "var", origins=origins.tolist(), horizon=horizon,
+        max_lag=max_lag, trials=trials, storage=storage, study_name=study_name,
+    )
+    result = build_model("var", study.best_params).fit(prices.iloc[:test_origin]).forecast(horizon)
+    prediction = result.mean.to_numpy()
+    actual = prices.iloc[test_origin:test_origin + horizon]
+    output = pd.DataFrame(
+        [
+            {"Date": date, "symbol": symbol, "horizon": step + 1,
+             "forecast": float(prediction[step, column]),
+             "variance": float(result.variance.iloc[step, column]),
+             "actual": float(actual.iloc[step, column])}
+            for step, date in enumerate(actual.index)
+            for column, symbol in enumerate(prices.columns)
+        ]
+    )
+    metrics = {
+        "validation_mape": study.best_value,
+        "best_params": study.best_params,
+        "test_mape": float(np.mean(np.abs(prediction - actual.to_numpy()) / actual.to_numpy())),
+        "test_mae_by_symbol": {
+            symbol: float(np.mean(np.abs(prediction[:, i] - actual.iloc[:, i].to_numpy())))
+            for i, symbol in enumerate(prices.columns)
+        },
+        "validation_origins": [str(prices.index[i]) for i in origins],
+        "test_origin": str(actual.index[0]),
+        "horizon": horizon,
+    }
+    return output, metrics
+
+
 def search_classical_model(
-    values: Sequence[float],
+    values: Sequence[float] | pd.DataFrame,
     model_name: str,
     *,
     horizon: int = 1,
@@ -323,14 +470,26 @@ def search_classical_model(
     storage: Optional[str] = None,
     study_name: Optional[str] = None,
     origins: Optional[Sequence[int]] = None,
+    max_lag: int = 5,
 ) -> Any:
     """Run an assumption-aware, expanding-window Optuna search.
 
     The returned study stores each accepted trial's diagnostics in user
     attributes and minimizes mean absolute error across chronological folds.
+    For VAR, it minimizes percentage error across multiple price scales.
     """
     import optuna
 
+    if model_name == "var":
+        if not isinstance(values, pd.DataFrame):
+            raise ValueError("VAR search requires a multivariate price DataFrame")
+        validation_origins = list(origins) if origins is not None else list(
+            rolling_origins(len(values), horizon, folds)
+        )
+        return search_var_model(
+            values, origins=validation_origins, horizon=horizon, max_lag=max_lag,
+            trials=trials, storage=storage, study_name=study_name,
+        )
     series = _finite_series(values)
     validation_origins = list(origins) if origins is not None else list(
         rolling_origins(len(series), horizon, folds)
@@ -404,6 +563,7 @@ def _main() -> None:
             "arfima_aparch",
             "sarfima_garch",
             "sarfima_aparch",
+            "var",
         ],
         required=True,
     )
@@ -413,8 +573,51 @@ def _main() -> None:
     parser.add_argument("--seasonal-period", type=int, default=0)
     parser.add_argument("--storage", help="Optuna storage URL, e.g. sqlite:///classical.db")
     parser.add_argument("--study-name")
+    parser.add_argument("--symbols-file", type=Path, help="VAR symbol group JSON from the multitask screener")
+    parser.add_argument("--data", type=Path, help="VAR input CSV or parquet instead of Binance")
+    parser.add_argument("--max-lag", type=int, default=5, help="Maximum lag for VAR search")
+    parser.add_argument("--out", type=Path, help="New directory for VAR predictions and metrics")
     args = parser.parse_args()
     from src.binance_data_collector import BinanceDataCollector
+
+    if args.model == "var":
+        from src.data_preprocessor import DataPreprocessor, hourly_date_splits
+
+        if args.interval != "1h" or args.column != "Close":
+            parser.error("VAR currently requires --interval 1h and --column Close")
+        if args.symbols_file:
+            with args.symbols_file.open(encoding="utf-8") as file:
+                symbols = json.load(file)["symbols"]
+            if not isinstance(symbols, list) or not all(isinstance(s, str) and s for s in symbols):
+                raise ValueError("Symbol file must contain a 'symbols' list of strings")
+        else:
+            symbols = args.symbols
+        with args.date_config.open(encoding="utf-8") as file:
+            dates = hourly_date_splits(json.load(file))
+        if args.data:
+            if args.data.suffix.lower() == ".csv":
+                data = pd.read_csv(args.data)
+            elif args.data.suffix.lower() in {".parquet", ".pq"}:
+                data = pd.read_parquet(args.data)
+            else:
+                parser.error("--data must be CSV or parquet")
+        else:
+            data = BinanceDataCollector().fetch_crypto_data(
+                symbols=symbols, interval="1h",
+                start_date=str(dates[0][0]), end_date=str(dates[2][1]),
+            )
+        prices = DataPreprocessor().prepare_multivariate_prices(data, symbols, dates[0][0], dates[2][1])
+        predictions, metrics = run_var_experiment(
+            prices, dates, max_lag=args.max_lag, horizon=args.horizon, folds=args.folds,
+            trials=args.trials, storage=args.storage, study_name=args.study_name,
+        )
+        if args.out:
+            args.out.mkdir(parents=True, exist_ok=False)
+            predictions.to_csv(args.out / "forecasts.csv", index=False)
+            with (args.out / "metrics.json").open("x", encoding="utf-8") as file:
+                json.dump(metrics, file, indent=2, allow_nan=False)
+        print(metrics)
+        return
 
     with args.date_config.open() as file:
         date_splits = json.load(file)

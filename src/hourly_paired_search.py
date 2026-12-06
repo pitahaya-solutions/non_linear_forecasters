@@ -12,7 +12,7 @@ import torch
 
 from src.data_preprocessor import DataPreprocessor, calendar_end
 from src.help_functions.predictor import (
-    create_df_from_predictions, hourly_price_predictions, predict_with_trained_model,
+    create_df_from_predictions, forecast_prices, predict_with_trained_model,
 )
 from src.hourly_gp_model import build_hourly_gp
 from src.training_functions import train_with_gp
@@ -80,7 +80,7 @@ def inputs_for(data, split, features, lag):
 
 def prices_for(mean, variance, data, scaler, features, inputs):
     predictions = create_df_from_predictions(mean, variance, data['dates_val'], data['y_val'])
-    return hourly_price_predictions(predictions, inputs, features, scaler, 'Log_Returns')
+    return forecast_prices(predictions, inputs, features, scaler, 'Log_Returns')
 
 
 def fit(data, scaler, features, params, schedule, seed, device, epochs, path, select):

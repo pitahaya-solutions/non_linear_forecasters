@@ -91,13 +91,7 @@ python -m src.optuna_trial_function --symbols BTC-USD --device cpu
 
 # Hourly LSTM + GP Close-price search
 python -m src.study_start_price_hourly
-python -m src.optuna_trial_function_price_hourly --symbols BTC-USD --device cpu
-
-# Paired hourly log-return search
-python -m src.optuna_trial_function_price_hourly --paired_search \
-  --target Log_Returns --symbols BTC-USD --raw_data artifacts/raw_data.parquet \
-  --study_name btc_paired_long --storage sqlite:///artifacts/btc_paired_long.db \
-  --output_dir artifacts/btc_paired_long --trials 20 --epochs 500 --device cpu
+python -m src.optuna_trial_function_price_hourly --symbols BTC-USD --device cpu --trials 40
 
 # LSTM only
 python -m src.optuna_trial_lstm_function --symbols BTC-USD --device cpu
@@ -107,13 +101,12 @@ python -m src.study_start_timefm
 python -m src.optuna_trial_timefm_function --symbols BTC-USD --interval 1h
 ```
 
-The paired hourly search compares constant Adam learning rates with cosine
-decay to a 10% floor, using an inner chronological validation slice. It selects
-the stopping epoch on that slice, refits on the full training period, and
-compares features with persistence on the original validation dates. The
-held-out test period is not used. Raw price MAE and uncertainty metrics are
-recorded alongside each trial. The best validation result is selection-biased.
-Use a new study and output directory for each run.
+The hourly Close-price search uses `Log_Returns` as its default input feature.
+Pass `--input_study_features Close` or a list of features to choose different
+inputs; the search does not automatically compare feature sets. It uses cosine
+annealing, with `max_epochs_per_cycle` selected by Optuna. The search loads an
+existing study and enqueues the parameters from `best_trial_params_1h.json`.
+`--study_name` and `--storage` can select another existing study.
 
 The TimeFM search can optionally receive historical columns as covariates:
 
@@ -125,6 +118,76 @@ python -m src.optuna_trial_timefm_function \
 ```
 
 Running several trial processes against the same SQLite study is possible, but it is worth checking the database and hardware setup first. The experiments can download a substantial amount of intraday data and, in the LSTM/GP case, benefit from a GPU.
+
+## Multi-task screening and VAR baseline
+
+Discover active Binance USDT spot markets and inspect the 20 most liquid by
+current 24-hour quote volume (change this with `--limit`). Select a group
+using hourly training-period log-return correlation with an anchor. Candidates are added in descending
+correlation order only when the group's shared timestamp coverage meets the
+threshold; this is a heuristic, not evidence of predictive performance.
+The JSON contains the selected symbols and screening statistics:
+
+```bash
+python -m src.multitask_screener --group-size 2 --min-coverage 0.95 --out group.json
+```
+
+The command also writes `group_correlation.pdf`, a heatmap of pairwise Pearson
+correlations of hourly log returns for all screened candidates during the
+training period. Each pair uses its available shared return timestamps; missing
+or constant histories show `N/A`. Large matrices span multiple pages. Use
+`--correlation-pdf` to choose another PDF path; existing outputs are not overwritten.
+Pass `--correlation-method spearman` to use Spearman rank correlation for both
+selection and the PDF; `pearson` is the default. The JSON records the method.
+
+The first candidate that can form a group is used as anchor. Pass `--anchor`
+to choose one or `--symbols BTCUSDT ETHUSDT SOLUSDT` to supply a candidate
+universe. With local `--data` and no `--symbols`, candidates are ranked by
+training-period observation count (ties alphabetically). The current Binance
+market list and 24-hour volume are not historical: discovery can introduce
+look-ahead and survivorship bias into retrospective experiments. Supply a
+historically chosen universe with `--symbols` for such comparisons. The
+screen does not test cointegration or demonstrate a multi-task improvement.
+The Binance collector checks the entire requested date range even when early
+batches are empty, so newer listings can contribute later history. This may
+require additional API requests for symbols without data.
+
+The multi-task Optuna search accepts symbol names via `--symbols`. It fits its
+feature scaler on training dates only, and minimizes the mean across symbols of
+validation Close MAE divided by each symbol's mean training Close. Raw and
+normalized per-symbol validation MAEs and the training means are logged and
+stored in trial user attributes. Each epoch's aggregate and per-symbol
+validation MAEs are logged and stored in the `validation_mae_by_epoch` trial
+user attribute after training completes (epoch numbers start at 1). Both checkpoint selection and trial ranking
+use this normalized metric. The calendar date ranges remain those in
+`validation/healthy_dates.json`. The new study name ends in
+`_mean_close_mae_v1`; create it with `src.study_start_multitask_lstmgp`
+using the same symbols, target, and storage before running the trial script.
+Its values are not comparable with the previous raw-MAE study.
+
+Run a VAR baseline on the same group:
+
+```bash
+python -m src.classical_model_search --model var --symbols-file group.json \
+  --max-lag 5 --trials 50 --horizon 24 --folds 3 --out artifacts/var-run
+```
+
+Both commands accept `--date-config` and `--data hourly.csv` (or parquet),
+with `Date`, `Symbol`, and `Close` columns; otherwise they download Binance
+hourly prices. Timestamps are UTC. The VAR requires complete consecutive
+hourly observations for all symbols across the configured periods and fails
+on gaps rather than treating missing hours as adjacent observations. A group
+passing a coverage threshold below 1 may therefore need additional data.
+It fits log returns and uses an Optuna study to select a lag from 1 through
+`--max-lag` by expanding validation-origin mean absolute percentage error.
+Trials are pruned when training-fold return ADF, stability, or multivariate
+residual whiteness checks fail. It then refits on train plus
+validation and forecasts the first `--horizon` hours of test without using
+test prices. `forecasts.csv` contains prices, variances, and actuals for each
+symbol and step; `metrics.json` contains validation and test errors. The
+exponentiated return point forecasts are conditional medians, not bias-adjusted
+expected prices. Variance assumes Gaussian innovations and fixed fitted
+parameters. Statistical tests do not certify the model's assumptions.
 
 ## Data and outputs
 

@@ -59,6 +59,89 @@ class ForecastResult:
         )
 
 
+@dataclass
+class MultivariateForecastResult:
+    """Forecasts in the same column order as a multivariate training frame."""
+
+    mean: pd.DataFrame
+    variance: pd.DataFrame
+    metadata: Dict[str, Any] = field(default_factory=dict)
+    current_value: Optional[pd.Series] = None
+    target: str = "Close"
+
+    def decision_signals(self, z_score: float = 1.96) -> pd.DataFrame:
+        if self.current_value is None:
+            raise ValueError("current_value is required to calculate decision signals")
+        return pd.concat(
+            [
+                ForecastResult(
+                    mean=self.mean[symbol],
+                    variance=self.variance[symbol],
+                    metadata=self.metadata,
+                    current_value=float(self.current_value[symbol]),
+                    target=self.target,
+                ).decision_signals(z_score).assign(symbol=symbol)
+                for symbol in self.mean.columns
+            ],
+            ignore_index=True,
+        )
+
+
+class VectorAutoregression:
+    """VAR on log returns, with forecasts reconstructed as Close prices."""
+
+    def __init__(self, lag: int = 1):
+        if lag < 1:
+            raise ValueError("lag must be positive")
+        self.lag = lag
+        self._fit = None
+        self._returns: Optional[pd.DataFrame] = None
+        self._last_close: Optional[pd.Series] = None
+
+    def fit(self, values: pd.DataFrame) -> "VectorAutoregression":
+        from statsmodels.tsa.api import VAR
+
+        if not isinstance(values, pd.DataFrame) or values.shape[1] < 2:
+            raise ValueError("VAR requires a DataFrame with at least two series")
+        if not values.columns.is_unique or not values.index.is_unique:
+            raise ValueError("VAR requires unique columns and timestamps")
+        if not values.index.is_monotonic_increasing:
+            raise ValueError("VAR observations must be in chronological order")
+        prices = values.astype("float64")
+        if not np.isfinite(prices.to_numpy()).all() or (prices <= 0).any().any():
+            raise ValueError("VAR Close prices must be finite and positive")
+        returns = np.log(prices).diff().dropna()
+        if len(returns) - self.lag <= self.lag * prices.shape[1] + 1:
+            raise ValueError(f"Insufficient training observations for VAR({self.lag})")
+        self._fit = VAR(returns).fit(self.lag, trend="c")
+        self._returns = returns
+        self._last_close = prices.iloc[-1].copy()
+        return self
+
+    def forecast(self, horizon: int) -> MultivariateForecastResult:
+        if self._fit is None or self._returns is None or self._last_close is None:
+            raise RuntimeError("Call fit before forecast")
+        if horizon < 1:
+            raise ValueError("horizon must be positive")
+        returns = self._fit.forecast(self._returns.to_numpy()[-self.lag:], steps=horizon)
+        point = self._last_close.to_numpy() * np.exp(np.cumsum(returns, axis=0))
+        coefficients = np.cumsum(self._fit.ma_rep(maxn=horizon - 1), axis=0)
+        covariance = np.asarray(self._fit.sigma_u)
+        increments = coefficients @ covariance @ np.transpose(coefficients, (0, 2, 1))
+        log_variance = np.diagonal(np.cumsum(increments, axis=0), axis1=1, axis2=2)
+        variance = point ** 2 * np.exp(log_variance) * np.expm1(log_variance)
+        if not np.isfinite(point).all() or not np.isfinite(variance).all():
+            raise FloatingPointError("VAR produced non-finite price forecasts")
+        return MultivariateForecastResult(
+            mean=pd.DataFrame(point, columns=self._returns.columns),
+            variance=pd.DataFrame(variance, columns=self._returns.columns),
+            metadata={"model": "var", "lag": self.lag,
+                      "point_forecast": "conditional_median",
+                      "variance_assumption": "Gaussian innovations"},
+            current_value=self._last_close.copy(),
+        )
+
+
 def _as_series(values: Sequence[float], name: str = "Close") -> pd.Series:
     series = pd.Series(values, dtype="float64", name=name).dropna()
     if series.empty:
@@ -547,4 +630,5 @@ MODEL_REGISTRY = {
     "aparch": APARCH,
     "moving_average": MovingAverage,
     "exponential_smoothing": ExponentialSmoothingModel,
+    "var": VectorAutoregression,
 }

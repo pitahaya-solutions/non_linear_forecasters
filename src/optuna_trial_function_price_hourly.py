@@ -4,7 +4,6 @@ author: @fjaraavila
 """
 
 import json
-from pathlib import Path
 
 import optuna
 import logging
@@ -20,6 +19,10 @@ from src.lstm_model import LSTMGeneralized_Output_SameSize
 import argparse
 from gpytorch import optim
 from gpytorch.likelihoods import GaussianLikelihood
+from src.help_functions.predictor import (
+    create_df_from_predictions, forecast_prices, lstm_prediction,
+)
+from sklearn.metrics import mean_absolute_error
 
 logging.basicConfig(level=logging.INFO, format='%(asctime)s - %(levelname)s - %(message)s')
 
@@ -29,30 +32,27 @@ with open('validation/healthy_dates.json', 'r') as f:
 parser = argparse.ArgumentParser(
     description = "hard-coded arguments for the lstm hyper-parameter search"
 )
-parser.add_argument('--symbols', nargs='+', default=['BTC-USD'], help='List of symbols to fetch data for')
+parser.add_argument('--symbols', nargs='+', default=['BTCUSDT'], help='List of symbols to fetch data for')
 parser.add_argument('--input_study_features', nargs='+',
-                    default=['Log_Returns'], help='List of features to use in the study')
+                    default=['Close'], help='List of features to use in the study')
+parser.add_argument('--target_column', type=str, help='Name of the target column')
 parser.add_argument('--device' , type=str, default='cuda',
                     help='Device to use for training (e.g., "cuda" or "cpu")')
 parser.add_argument('--pretrained_mean_function', type=str, default=None,
                     help='Path to a pretrained mean function model (optional)')
-parser.add_argument('--paired_search', action='store_true',
-                    help='Run the paired hourly feature and scheduler comparison')
-parser.add_argument('--target', choices=['Log_Returns'], default='Log_Returns')
-parser.add_argument('--raw_data', type=Path)
-parser.add_argument('--trials', type=int, default=20)
-parser.add_argument('--epochs', type=int, default=500)
-parser.add_argument('--storage', default='sqlite:///mydb_lstm_crypto_raw_GP_1h_w_lag.db')
-parser.add_argument('--study_name')
-parser.add_argument('--output_dir', type=Path, default=Path('hourly_search'))
-parser.add_argument('--seed', type=int, default=42)
+parser.add_argument('--trials', type=int, default=40, help='Number of Optuna trials to run (default: 40)')
+parser.add_argument('--storage', default='sqlite:///mydb_lstm_crypto_raw_GP_1h.db',
+                    help='Optuna storage URL')
 
 DATES_START_STUDY = config_dates['train']['start']
 DATES_END_STUDY = config_dates['test']['end']
 SYMBOLS = parser.parse_args().symbols
 INPUT_STUDY_FEATURES = parser.parse_args().input_study_features
 DEVICE = parser.parse_args().device
+TARGET_COLUMN = parser.parse_args().target_column or 'Close'
 PRETRAINED_MEAN_FUNCTION = parser.parse_args().pretrained_mean_function
+
+study_name = f'lstm_cryptoraw_study_PeriodicMaternKernel_1h_{SYMBOLS[0]}'
 
 def objective(trial):
     #Define hyperparameters to optimize
@@ -75,22 +75,32 @@ def objective(trial):
                                                   end_date = DATES_END_STUDY)
     logging.info(f"Fetching data for symbols: {SYMBOLS} from {DATES_START_STUDY} to {DATES_END_STUDY} with frequency {interval}")
     preprocessor = DataPreprocessor()
-    processed_data = preprocessor.prepare_features(crypto_raw_data, target_col='Close', drop_bad_values=False)
-    columns = list(dict.fromkeys([*INPUT_STUDY_FEATURES, 'Close']))
+    processed_data = preprocessor.prepare_features(crypto_raw_data, target_col=TARGET_COLUMN, drop_bad_values=False)
+    logging.info(f'Target column: {TARGET_COLUMN}')
+    if TARGET_COLUMN == 'Log_Returns':
+        # The final Close in every sequence is required to turn the predicted
+        # return into its corresponding next Close.
+        columns = list(dict.fromkeys([*INPUT_STUDY_FEATURES, 'Log_Returns', 'Close']))
+    elif TARGET_COLUMN == 'Close':
+        columns = list(dict.fromkeys([*INPUT_STUDY_FEATURES, 'Close']))
+    else:
+        raise ValueError("target_column must be 'Close' or 'Log_Returns'")
+    print(f"Columns used for LSTM: {columns}")
+
     processed_data = preprocessor.scale_features(processed_data.set_index(['Date', 'Symbol'])[columns].dropna(),
                                                  scaler = 'minmax')
     # Build training and validation splits here from the API-fetched dataframe.
 
     lstm_data = preprocessor.prepare_lstm_data(processed_data.reset_index(), symbols = SYMBOLS,
                                                sequence_length = lstm_shape_lag,
-                                               target_col = 'Close',
+                                               target_col = TARGET_COLUMN,
                                                prediction_horizon=1,
                                                date_splits =  {
                                                    'train': config_dates['train'],
                                                    'validation': config_dates['validation'],
                                                    'test': config_dates['test']
                                                    },
-                                               input_study_features = INPUT_STUDY_FEATURES
+                                               input_study_features = columns
                                                )
 
     logging.info(f'LSTM matrix is of shape {str(lstm_data["X_train"].shape)}')
@@ -178,6 +188,30 @@ def objective(trial):
         torch.from_numpy(lstm_data['X_val']).float(),
         torch.from_numpy(lstm_data['y_val']).float()
     )
+
+    def validation_price_mae(scaled_mean):
+        """Select the checkpoint by raw Close MAE, not scaled-return MAE."""
+        predictions = create_df_from_predictions(
+            scaled_mean.detach().cpu().numpy(),
+            variance=torch.zeros(len(scaled_mean)),
+            indexing=lstm_data['dates_val'],
+            actual=lstm_data['y_val'],
+        )
+        if TARGET_COLUMN == 'Log_Returns':
+            # ``forecast_prices`` unscales the return, then applies
+            # Close[t + 1] = Close[t] * exp(log_return[t + 1]).
+            prices = forecast_prices(
+                predictions, lstm_data['X_val'], columns,
+                preprocessor.scaler_used, 'Log_Returns',
+            )
+        else:
+            # A Close target is only inverse-scaled; no compounding occurs.
+            prices = forecast_prices(
+                predictions, lstm_data['X_val'], columns,
+                preprocessor.scaler_used, 'Close',
+            )
+        return float(mean_absolute_error(prices['actual'], prices['mean']))
+
     logging.info(f"Starting training with the following hyperparameters: \
                  lstm_shape_lag={lstm_shape_lag}, lstm_hidden_size={lstm_hidden_size}, batch_size={batch_size}, \
                  num_layers={num_layers}, dropout={dropout_sug}, natural_gradient_lr={natural_gradient_lr}, \
@@ -196,26 +230,44 @@ def objective(trial):
         min_delta=1e-5,
         patience=50,
         monitor='val',
+        validation_metric=validation_price_mae,
         save_metrics=False,
         device=torch.device(DEVICE)
     )
     logging.info(f"Best validation MAE: {best_metrics['mae_val']}")
-    return best_metrics['mae_val'] # Return the validation loss for Optuna to minimize
 
-storage_name = "sqlite:///mydb_lstm_crypto_raw_GP_1h_w_lag.db"
+    predictions_df_validation = lstm_prediction(
+        trained_model,
+        torch.from_numpy(lstm_data['X_val']).float(),
+        likelihood,
+        indexing=lstm_data['dates_val'],
+    )
+    # ``y_val`` is scaled.  The conversion helper first unscales it and, for
+    # log returns, reconstructs the observed Close from the input baseline.
+    predictions_df_validation['actual'] = lstm_data['y_val']
+    if TARGET_COLUMN == 'Log_Returns':
+        price_predictions = forecast_prices(
+            predictions_df_validation, lstm_data['X_val'], columns,
+            preprocessor.scaler_used, 'Log_Returns',
+        )
+    else:
+        price_predictions = forecast_prices(
+            predictions_df_validation, lstm_data['X_val'], columns,
+            preprocessor.scaler_used, 'Close',
+        )
+    validation_mae = mean_absolute_error(price_predictions['actual'], price_predictions['mean'])
+    logging.info('Best validation Close MAE from %s forecast: %.6f',
+                 TARGET_COLUMN, validation_mae)
+    return validation_mae
 
 if __name__ == "__main__":
     args = parser.parse_args()
-    if args.paired_search:
-        if args.trials < 1 or args.epochs < 1:
-            parser.error('--trials and --epochs must be positive')
-        from src.hourly_paired_search import run_paired_search
-        run_paired_search(args, config_dates)
-        raise SystemExit(0)
+    if args.trials < 1:
+        parser.error('--trials must be positive')
     study = optuna.load_study(
-        study_name="lstm_cryptoraw_study_PeriodicMaternKernel", storage=storage_name
+        study_name=study_name, storage=args.storage
     )
     with open('best_trial_params_1h.json', 'r') as f:
         best_params = json.load(f)
     study.enqueue_trial(best_params)
-    study.optimize(objective, n_trials=40)
+    study.optimize(objective, n_trials=args.trials)

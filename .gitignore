@@ -13,3 +13,5 @@ _plots/
 .venv/
 *.html
 *.json
+*.pdf
+artifacts/

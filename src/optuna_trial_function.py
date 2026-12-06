@@ -30,14 +30,15 @@ with open('lstm_only_best_params.json', 'r') as f:
 parser = argparse.ArgumentParser(
     description = "hard-coded arguments for the lstm hyper-parameter search"
 )
-parser.add_argument('--symbols', nargs='+', default=['BTC-USD'], help='List of symbols to fetch data for')
+parser.add_argument('--symbols', nargs='+', default=['BTCUSDT'], help='List of symbols to fetch data for')
 parser.add_argument('--input_study_features', nargs='+', 
                     default=['Log_Returns'], help='List of features to use in the study')
 parser.add_argument('--device' , type=str, default='cuda', 
                     help='Device to use for training (e.g., "cuda" or "cpu")')
 parser.add_argument('--pretrained_mean_function', type=str, default=None, 
                     help='Path to a pretrained mean function model (optional)')
-parser.add_argument('--')
+parser.add_argument('--target_column', type=str, default='Log_Returns',
+                    help='Name of the target column')
 
 DATES_START_STUDY = config_dates['train']['start']
 DATES_END_STUDY = config_dates['test']['end']

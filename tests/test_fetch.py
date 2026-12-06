@@ -2,6 +2,7 @@ from src.binance_data_collector import BinanceDataCollector
 from src.data_preprocessor import DataPreprocessor
 from src.stock_data_collector import StockDataCollector
 import logging
+import pandas as pd
 
 logging.basicConfig(level=logging.INFO)
 
@@ -10,7 +11,7 @@ def test_fetch():
     collector = BinanceDataCollector()
     
     # Fetch historical data for a specific symbol and interval
-    symbol = 'BTC-USD'
+    symbol = 'BTCUSDT'
     interval = '1m'
     start_time = '2024-01-01 00:00:00'
     end_time = '2024-01-15 01:00:00'
@@ -31,18 +32,45 @@ df_test = stupid_preprocessor.prepare_features(test_data, target_col = 'Returns'
 
 df_test[df_test['Returns'].isna()]
 
-sequences = stupid_preprocessor.create_sequences(df_test, symbol = 'BTC-USD', 
+sequences = stupid_preprocessor.create_sequences(df_test, symbol = 'BTCUSDT', 
                                                  sequence_length = 5, target_col='Returns', 
                                                  prediction_horizon=1, input_study_features=['Returns', 'Volume'])
 
-sequences_lstm = stupid_preprocessor.prepare_lstm_data(df_test, symbols=['BTC-USD'], sequence_length=5, target_col='Returns')
+sequences_lstm = stupid_preprocessor.prepare_lstm_data(df_test, symbols=['BTCUSDT'], sequence_length=5, target_col='Returns')
+
+
+def test_fetch_multitask():
+    collector = BinanceDataCollector()
+    symbols = ['BTCUSDT', 'ETHUSDT', 'TRXUSDT']
+    interval = '1h'
+    start_time = '2024-01-01 00:00:00'
+    end_time = '2024-01-15 01:00:00'
+    data = collector.fetch_crypto_data(symbols = symbols, interval = interval, days_back=15)
+    return data
+
+test_data = test_fetch_multitask()
+stupid_preprocessor = DataPreprocessor()
+test_data_pivoted = stupid_preprocessor.pivot_according_to_symbol(test_data)
+
+dummy_lstms = stupid_preprocessor.prepare_lstm_data(test_data[['Date', 'Symbol', 'Close']], 
+                                                    symbols=['BTCUSDT', 'ETHUSDT', 'TRXUSDT'], 
+                                                    sequence_length=10, target_col='Close',
+                                                    input_study_features=['Close'])
+
+dummy_lstms['X_train']
+new_date_rangedate = dummy_lstms['dates_train']
+new_date_rangedate = pd.date_range(start = dummy_lstms['dates_train'].min() - pd.Timedelta(hours = 3), 
+                                   end = dummy_lstms['dates_train'].max())
+test_data_pivoted.loc[test_data_pivoted.index.isin(new_date_rangedate), 
+                      [('BTCUSDT','Close'), ('ETHUSDT','Close')]]
+test_data_pivoted[[('BTCUSDT','Close'), ('ETHUSDT','Close')]]
 
 
 def test_transform_to_lstm_matrix():
     collector = BinanceDataCollector()
     preprocessor = DataPreprocessor()
 
-    symbol = 'BTC-USD'
+    symbol = 'BTCUSDT'
     interval = '1m'
 
     raw_data = collector.fetch_crypto_data(symbols=[symbol], interval=interval, days_back=15)

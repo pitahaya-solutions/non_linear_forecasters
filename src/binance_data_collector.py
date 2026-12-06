@@ -20,6 +20,11 @@ import hmac
 
 logging.basicConfig(level=logging.INFO)
 
+
+class NoDataCollectedError(ValueError):
+    """No price data was available for the requested symbols and time range."""
+
+
 class BinanceDataCollector:
     """
     Enhanced cryptocurrency data collector using Binance API.
@@ -49,23 +54,6 @@ class BinanceDataCollector:
         os.makedirs(data_dir, exist_ok=True)
         
         # Symbol mappings (Binance uses different format)
-        self.symbol_mapping = {
-            'BTC-USD': 'BTCUSDT',
-            'ETH-USD': 'ETHUSDT', 
-            'ADA-USD': 'ADAUSDT',
-            'DOT-USD': 'DOTUSDT',
-            'LINK-USD': 'LINKUSDT',
-            'LTC-USD': 'LTCUSDT',
-            'XRP-USD': 'XRPUSDT',
-            'SOL-USD': 'SOLUSDT',
-            'AVAX-USD': 'AVAXUSDT',
-            'MATIC-USD': 'MATICUSDT',
-            'UNI-USD': 'UNIUSDT',
-            'ATOM-USD': 'ATOMUSDT',
-            'ALGO-USD': 'ALGOUSDT',
-            'VET-USD': 'VETUSDT',
-            'ICP-USD': 'ICPUSDT'
-        }
         
         # Available intervals
         self.intervals = {
@@ -121,6 +109,24 @@ class BinanceDataCollector:
             response = requests.get(url, headers=headers, params=params, timeout=10)
             response.raise_for_status()
             return response.json()
+        except requests.exceptions.HTTPError as error:
+            try:
+                api_error = response.json()
+            except ValueError:
+                api_error = response.text.strip()
+
+            if isinstance(api_error, dict):
+                code = api_error.get('code')
+                message = api_error.get('msg')
+                details = f"Binance API error {code}: {message}" if code is not None or message else str(api_error)
+            else:
+                details = str(api_error)
+
+            logging.error("API request failed: %s (%s)", error, details)
+            raise requests.exceptions.HTTPError(
+                f"{error} - {details}",
+                response=response,
+            ) from error
         except requests.exceptions.RequestException as e:
             logging.error(f"API request failed: {e}")
             raise
@@ -161,7 +167,7 @@ class BinanceDataCollector:
             for symbol in symbols:
                 ticker = self._make_request(
                     "/api/v3/ticker/24hr",
-                    {'symbol': self.symbol_mapping.get(symbol, symbol)},
+                    symbol=symbol,
                 )
                 tickers.append(ticker)
             return tickers
@@ -191,10 +197,7 @@ class BinanceDataCollector:
             pd.DataFrame: OHLCV data
         """
         # Convert yfinance-style symbols if needed
-        if symbol in self.symbol_mapping:
-            binance_symbol = self.symbol_mapping[symbol]
-        else:
-            binance_symbol = symbol
+        binance_symbol = symbol
         
         #logging.info(f"Fetching {interval} data for {binance_symbol}...")
         
@@ -245,9 +248,11 @@ class BinanceDataCollector:
             #logging.info(f"Fetched {len(df)} records for {symbol}")
             return df
             
+        except requests.exceptions.RequestException:
+            raise
         except Exception as e:
             logging.error(f"Error fetching data for {symbol}: {str(e)}")
-            return pd.DataFrame()
+            raise
     
     def fetch_crypto_data(
         self, 
@@ -267,11 +272,17 @@ class BinanceDataCollector:
             start_date (str): Start date, e.g. '2023-01-01'. Takes precedence over days_back.
             end_date (str): End date, e.g. '2023-12-31'. Defaults to now if start_date is given.
             days_back (int): Number of days to fetch, used only if start_date is not given.
-            limit_per_request (int): Limit per API request
+            limit_per_request (int): Positive limit per API request
             
         Returns:
             pd.DataFrame: Combined cryptocurrency data
+
+        Raises:
+            NoDataCollectedError: No data was returned for any requested symbol.
+            requests.exceptions.RequestException: A single-symbol request failed.
         """
+        if limit_per_request <= 0:
+            raise ValueError("limit_per_request must be positive")
         # Resolve the time range: explicit dates take precedence over days_back
         if start_date is not None:
             start_time = pd.to_datetime(start_date).to_pydatetime()
@@ -287,6 +298,7 @@ class BinanceDataCollector:
             logging.info(f"Interval: {interval}, Days back: {days_back}")
         
         all_data = []
+        request_errors = []
         
         for symbol in symbols:
             try:
@@ -325,9 +337,6 @@ class BinanceDataCollector:
                     # Move to next batch
                     current_start = current_end
                     
-                    if current_end >= end_time or len(symbol_data) == 0:
-                        break
-                
                 # Combine batches for this symbol
                 if symbol_data:
                     combined_symbol_data = pd.concat(symbol_data, ignore_index=True)
@@ -338,9 +347,15 @@ class BinanceDataCollector:
                 else:
                     logging.warning(f"No data collected for {symbol}")
                     
+            except requests.exceptions.RequestException as e:
+                logging.error(f"Error processing {symbol}: {str(e)}")
+                if len(symbols) == 1:
+                    raise
+                request_errors.append(f"{symbol}: {e}")
+                continue
             except Exception as e:
                 logging.error(f"Error processing {symbol}: {str(e)}")
-                continue
+                raise
         
         if all_data:
             combined_data = pd.concat(all_data, ignore_index=True)
@@ -350,7 +365,12 @@ class BinanceDataCollector:
             logging.info(f"Date range: {combined_data['Date'].min()} to {combined_data['Date'].max()}")
             return combined_data
         else:
-            raise ValueError("No data was successfully collected from Binance API") 
+            if request_errors:
+                raise ValueError(
+                    "No data was successfully collected from Binance API. "
+                    "Request errors: " + "; ".join(request_errors)
+                )
+            raise NoDataCollectedError("No data was successfully collected from Binance API")
     
     def calculate_enhanced_volatility_features(self, df: pd.DataFrame) -> pd.DataFrame:
         """
