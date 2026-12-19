@@ -15,3 +15,5 @@ _plots/
 *.json
 *.pdf
 artifacts/
+best_trial_params.json
+*.joblib

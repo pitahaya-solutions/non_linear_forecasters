@@ -7,6 +7,7 @@ import json
 
 import optuna
 import logging
+import pandas as pd
 import torch
 from gpytorch.kernels import RBFKernel, MaternKernel, PeriodicKernel
 from src.gpytorch_model import LatentSVGP, DeepKernelSVGP, MultiTaskLatentSVGP
@@ -20,7 +21,8 @@ import argparse
 from gpytorch import optim
 from gpytorch.likelihoods import GaussianLikelihood, MultitaskGaussianLikelihood
 from src.help_functions.predictor import (
-    forecast_multitask_prices, predict_with_trained_model,
+    forecast_multitask_targets, multitask_target_prices,
+    predict_with_trained_model,
 )
 from src.help_functions.multitask_metrics import multitask_price_mae, training_mean_close
 
@@ -55,7 +57,7 @@ TARGET_COLUMN = parser.parse_args().target_column or 'Close'
 PRETRAINED_MEAN_FUNCTION = parser.parse_args().pretrained_mean_function
 TASK_NUMBER = len(SYMBOLS)
 
-study_name = f'lstm_cryptoraw_study_PeriodicMaternKernel_1h_{SYMBOLS}_{TARGET_COLUMN}_mean_close_mae_v1'
+study_name = f'lstm_cryptoraw_study_PeriodicMaternKernel_1h_{SYMBOLS}_{TARGET_COLUMN}'
 
 
 def objective(trial):
@@ -83,23 +85,31 @@ def objective(trial):
     preprocessor = DataPreprocessor()
     processed_data = preprocessor.prepare_features(crypto_raw_data, target_col=TARGET_COLUMN, drop_bad_values=False)
     logging.info(f'Target column: {TARGET_COLUMN}')
-    if TARGET_COLUMN == 'Log_Returns':
-        # The final Close in every sequence is required to turn the predicted
-        # return into its corresponding next Close.
-        columns = ['Close', 'Log_Returns']
-    elif TARGET_COLUMN == 'Close':
-        columns = ['Close']
-    else:
+    if TARGET_COLUMN not in ('Close', 'Log_Returns'):
         raise ValueError("target_column must be 'Close' or 'Log_Returns'")
+    columns = list(INPUT_STUDY_FEATURES)
+    if not columns or len(columns) != len(set(columns)):
+        raise ValueError('input_study_features must contain distinct feature names')
     print(f"Columns used for LSTM: {columns}")
 
     train_means = training_mean_close(processed_data, SYMBOLS, config_dates['train'])
-    processed_data = preprocessor.scale_for_date_splits(
-        processed_data.set_index(['Date', 'Symbol']), columns, config_dates['train']
-    ).dropna()
+    close_history = processed_data[['Date', 'Symbol', 'Close']].copy()
+    if 'Log_Returns' in processed_data:
+        processed_data = preprocessor.remove_gap_returns(processed_data, interval)
+    processed_data = processed_data.set_index(['Date', 'Symbol'])
+    if processed_data.index.has_duplicates:
+        raise ValueError('Duplicate symbol/date observations in input data')
+    target_preprocessor = DataPreprocessor()
+    scaled_features = preprocessor.scale_for_date_splits(
+        processed_data, columns, config_dates['train']
+    )
+    scaled_target = target_preprocessor.scale_for_date_splits(
+        processed_data, [TARGET_COLUMN], config_dates['train']
+    )
+    scaled_features[TARGET_COLUMN] = scaled_target[TARGET_COLUMN]
     # Build training and validation splits here from the API-fetched dataframe.
 
-    lstm_data = preprocessor.prepare_lstm_data(processed_data.reset_index(), symbols = SYMBOLS,
+    lstm_data = preprocessor.prepare_lstm_data(scaled_features.reset_index(), symbols = SYMBOLS,
                                                sequence_length = lstm_shape_lag,
                                                target_col = TARGET_COLUMN,
                                                prediction_horizon=1,
@@ -108,10 +118,17 @@ def objective(trial):
                                                    'validation': config_dates['validation'],
                                                    'test': config_dates['test']
                                                    },
-                                               input_study_features = columns
+                                               input_study_features = columns,
+                                               expected_interval=interval,
+                                               drop_unavailable_features=False,
                                                )
 
     logging.info(f'LSTM matrix is of shape {str(lstm_data["X_train"].shape)}')
+
+    previous_close = None
+    if TARGET_COLUMN == 'Log_Returns':
+        close_history['Date'] = pd.to_datetime(close_history['Date']) + pd.Timedelta(interval)
+        previous_close = close_history.set_index(['Date', 'Symbol'])['Close']
 
     del crypto_raw_data
     del processed_data
@@ -163,18 +180,19 @@ def objective(trial):
 
     def validation_price_mae(scaled_mean):
         """Select by mean per-symbol normalized Close MAE."""
-        prices = forecast_multitask_prices(
-            mean=scaled_mean,
-            variance=torch.zeros_like(scaled_mean),
-            actual=lstm_data['y_val'],
-            inputs=lstm_data['X_val'],
+        forecasts = forecast_multitask_targets(
+            mean=pd.DataFrame(scaled_mean.detach().cpu().numpy()),
+            variance=pd.DataFrame(torch.zeros_like(scaled_mean).cpu().numpy()),
+            actual=pd.DataFrame(lstm_data['y_val']),
             indexing=lstm_data['dates_val'],
             symbols=lstm_data['symbols'],
-            features=columns,
-            scaler=preprocessor.scaler_used,
+            scaler=target_preprocessor.scaler_used,
             target=TARGET_COLUMN,
         )
-        symbol_metrics = multitask_price_mae(prices, train_means)
+        prices = multitask_target_prices(forecasts, TARGET_COLUMN, previous_close)
+        symbol_metrics = multitask_price_mae(
+            prices, train_means, prediction_col='price_median', actual_col='price_actual'
+        )
         score = float(symbol_metrics['normalized_mae'].mean())
         epoch = len(validation_mae_by_epoch) + 1
         per_symbol = {
@@ -236,18 +254,19 @@ def objective(trial):
         likelihood=likelihood,
         X_test=torch.from_numpy(lstm_data['X_val']).float(),
     )
-    price_predictions = forecast_multitask_prices(
-        mean=prediction_mean,
-        variance=prediction_variance,
-        actual=lstm_data['y_val'],
-        inputs=lstm_data['X_val'],
+    target_predictions = forecast_multitask_targets(
+        mean=pd.DataFrame(prediction_mean.detach().cpu().numpy()),
+        variance=pd.DataFrame(prediction_variance.detach().cpu().numpy()),
+        actual=pd.DataFrame(lstm_data['y_val']),
         indexing=lstm_data['dates_val'],
         symbols=lstm_data['symbols'],
-        features=columns,
-        scaler=preprocessor.scaler_used,
+        scaler=target_preprocessor.scaler_used,
         target=TARGET_COLUMN,
     )
-    symbol_metrics = multitask_price_mae(price_predictions, train_means)
+    price_predictions = multitask_target_prices(target_predictions, TARGET_COLUMN, previous_close)
+    symbol_metrics = multitask_price_mae(
+        price_predictions, train_means, prediction_col='price_median', actual_col='price_actual'
+    )
     validation_mae = float(symbol_metrics['normalized_mae'].mean())
     trial.set_user_attr('validation_mae_by_symbol', {
         symbol: float(row['raw_mae']) for symbol, row in symbol_metrics.iterrows()

@@ -173,34 +173,33 @@ def forecast_prices(predictions, inputs, features, scaler, target):
     return result
 
 
-def forecast_multitask_prices(mean, variance, actual, inputs, indexing, symbols,
-                              features, scaler, target, confidence=0.95):
-    """Convert ``(samples, tasks)`` scaled predictions into price forecasts."""
-    if target not in {'Close', 'Log_Returns'}:
-        raise ValueError("target must be 'Close' or 'Log_Returns'")
+def forecast_multitask_targets(mean: pd.DataFrame, variance: pd.DataFrame,
+                               actual: pd.DataFrame | None, indexing, symbols,
+                               scaler, target, confidence=0.95):
+    """Return marginal Gaussian forecasts; actual targets may be None."""
     if not 0 < confidence < 1:
         raise ValueError('confidence must be between 0 and 1')
+    if not isinstance(mean, pd.DataFrame):
+        raise TypeError('mean must be a pandas DataFrame')
+    if not isinstance(variance, pd.DataFrame):
+        raise TypeError('variance must be a pandas DataFrame')
+    if actual is not None and not isinstance(actual, pd.DataFrame):
+        raise TypeError('actual must be a pandas DataFrame or None')
 
-    arrays = {
-        name: np.asarray(value.detach().cpu() if isinstance(value, torch.Tensor) else value)
-        for name, value in {
-            'mean': mean,
-            'variance': variance,
-            'actual': actual,
-        }.items()
-    }
-    if arrays['mean'].ndim != 2:
-        raise ValueError(
-            f"mean must have shape (samples, tasks), got {arrays['mean'].shape}"
-        )
-    sample_count, task_count = arrays['mean'].shape
+    mean = mean.copy()
+    variance = variance.copy()
+    sample_count, task_count = mean.shape
     if task_count != len(symbols):
         raise ValueError(
             f'Prediction task count {task_count} does not match '
             f'{len(symbols)} symbols'
         )
     expected_shape = (sample_count, task_count)
-    for name, values in arrays.items():
+    values_by_name = [('variance', variance)]
+    if actual is not None:
+        actual = actual.copy()
+        values_by_name.append(('actual', actual))
+    for name, values in values_by_name:
         if values.shape != expected_shape:
             raise ValueError(
                 f'{name} shape {values.shape} does not match prediction shape '
@@ -210,72 +209,81 @@ def forecast_multitask_prices(mean, variance, actual, inputs, indexing, symbols,
         raise ValueError(
             f'Index has {len(indexing)} rows, expected {sample_count}'
         )
-    inputs = np.asarray(inputs)
-    if inputs.ndim != 3 or inputs.shape[0] != sample_count:
-        raise ValueError(
-            f'inputs shape {inputs.shape} does not match {sample_count} samples'
-        )
+    if list(scaler.feature_names_in_) != [target]:
+        raise ValueError(f'scaler must be fitted on only {target!r}')
 
-    scaler_features = list(scaler.feature_names_in_)
-    feature_names = list(features)
-    target_index = scaler_features.index(target)
-    target_scale = scaler.scale_[target_index]
-    if target_scale == 0:
-        raise ValueError(f'{target} scaler scale must be non-zero')
+    mean.index = pd.Index(indexing, name='date')
+    mean.columns = pd.Index(symbols, name='symbol')
+    variance.index = mean.index
+    variance.columns = mean.columns
 
-    raw_mean = (arrays['mean'] - scaler.min_[target_index]) / target_scale
-    raw_actual = (arrays['actual'] - scaler.min_[target_index]) / target_scale
-    raw_std = np.sqrt(arrays['variance']) / abs(target_scale)
-    if not np.isfinite(np.stack([raw_mean, raw_actual, raw_std])).all():
-        raise ValueError('Non-finite multitask predictions or variance')
-    if (raw_std < 0).any():
-        raise ValueError('Predictive variance must be non-negative')
-
-    task_rows = np.repeat(np.asarray(indexing), task_count)
-    task_labels = np.tile(np.asarray(symbols), sample_count)
-    result = pd.DataFrame(
-        index=pd.MultiIndex.from_arrays(
-            [task_rows, task_labels], names=['date', 'symbol']
-        )
-    )
-    result['target_mean'] = raw_mean.reshape(-1)
-    result['target_actual'] = raw_actual.reshape(-1)
-    result['target_std'] = raw_std.reshape(-1)
+    if not np.isfinite(variance.to_numpy()).all() or (variance < 0).any().any():
+        raise ValueError('Predictive variance must be finite and non-negative')
     z_score = norm.ppf(0.5 + confidence / 2)
+    scaled = pd.DataFrame({
+        'mean': mean.stack(),
+        'lower': (mean - z_score * variance.pow(0.5)).stack(),
+        'upper': (mean + z_score * variance.pow(0.5)).stack(),
+    })
+    scaled_for_inverse = pd.concat(
+        [scaled[column].rename(target) for column in scaled.columns],
+        ignore_index=True,
+    )
+    inverted = pd.DataFrame(
+        scaler.inverse_transform(scaled_for_inverse.to_frame()),
+        columns=[target],
+    )
+    row_count = len(scaled)
+    result = scaled.copy()
+    result['target_mean'] = inverted.iloc[:row_count].set_index(result.index)[target]
+    result['target_lower'] = inverted.iloc[row_count:2 * row_count].set_index(result.index)[target]
+    result['target_upper'] = inverted.iloc[2 * row_count:].set_index(result.index)[target]
+    result = result.drop(columns=['mean', 'lower', 'upper'])
 
+    if actual is not None:
+        actual.index = mean.index
+        actual.columns = mean.columns
+        actual = actual.stack().rename(target).to_frame()
+        result['target_actual'] = pd.DataFrame(
+            scaler.inverse_transform(actual),
+            index=result.index,
+            columns=[target],
+        )[target]
+        if not np.isfinite(result['target_actual'].to_numpy()).all():
+            raise ValueError('Non-finite multitask targets')
+    if not np.isfinite(result.to_numpy()).all():
+        raise ValueError('Non-finite multitask predictions or intervals')
+    return result
+
+
+def multitask_target_prices(forecasts, target, previous_close=None):
+    """Convert Close or Gaussian log-return forecasts to price forecasts.
+
+    For log returns, previous_close is indexed by target date and symbol.
+    """
+    result = forecasts.copy()
     if target == 'Close':
-        result['mean'] = result['target_mean']
-        result['actual'] = result['target_actual']
-        result['lower_95'] = raw_mean.reshape(-1) - z_score * raw_std.reshape(-1)
-        result['upper_95'] = raw_mean.reshape(-1) + z_score * raw_std.reshape(-1)
-    else:
-        if 'Close' not in feature_names:
-            raise ValueError(
-                'Log_Returns forecasts require Close in input features'
-            )
-        close_index = scaler_features.index('Close')
-        close_offsets = (
-            np.arange(task_count) * len(feature_names)
-            + feature_names.index('Close')
-        )
-        if inputs.shape[-1] != task_count * len(feature_names):
-            raise ValueError(
-                f'Expected {task_count * len(feature_names)} input columns, '
-                f'got {inputs.shape[-1]}'
-            )
-        baseline = (
-            inputs[:, -1, close_offsets] - scaler.min_[close_index]
-        ) / scaler.scale_[close_index]
+        result['price_median'] = result['target_mean']
+        if 'target_actual' in result:
+            result['price_actual'] = result['target_actual']
+        result['price_lower'] = result['target_lower']
+        result['price_upper'] = result['target_upper']
+    elif target == 'Log_Returns':
+        if previous_close is None:
+            raise ValueError('Log-return price conversion requires Close history')
+        if not previous_close.index.is_unique:
+            raise ValueError('Duplicate symbol/date observations in Close history')
+        baseline = previous_close.reindex(result.index)
         if not np.isfinite(baseline).all() or (baseline <= 0).any():
-            raise ValueError('Previous close must be finite and positive')
-        lower_return = raw_mean - z_score * raw_std
-        upper_return = raw_mean + z_score * raw_std
-        result['baseline'] = baseline.reshape(-1)
-        result['mean'] = (baseline * np.exp(raw_mean)).reshape(-1)
-        result['actual'] = (baseline * np.exp(raw_actual)).reshape(-1)
-        result['lower_95'] = (baseline * np.exp(lower_return)).reshape(-1)
-        result['upper_95'] = (baseline * np.exp(upper_return)).reshape(-1)
-
+            raise ValueError('Previous Close must be available, finite and positive for each forecast')
+        result['previous_close'] = baseline
+        result['price_median'] = baseline * np.exp(result['target_mean'])
+        if 'target_actual' in result:
+            result['price_actual'] = baseline * np.exp(result['target_actual'])
+        result['price_lower'] = baseline * np.exp(result['target_lower'])
+        result['price_upper'] = baseline * np.exp(result['target_upper'])
+    else:
+        raise ValueError("Price conversion supports only 'Close' and 'Log_Returns'")
     if not np.isfinite(result.to_numpy()).all():
         raise ValueError('Non-finite multitask price predictions or intervals')
     return result

@@ -38,13 +38,17 @@ parser.add_argument('--device' , type=str, default='cuda',
 parser.add_argument('--pretrained_mean_function', type=str, default=None, 
                     help='Path to a pretrained mean function model (optional)')
 parser.add_argument('--target_column', type=str, default='Log_Returns',
-                    help='Name of the target column')
+                    help='Name of the target column; must be one of --input_study_features')
 
 DATES_START_STUDY = config_dates['train']['start']
 DATES_END_STUDY = config_dates['test']['end']
 SYMBOLS = parser.parse_args().symbols
 INPUT_STUDY_FEATURES = parser.parse_args().input_study_features
 DEVICE = parser.parse_args().device
+TARGET_COLUMN = parser.parse_args().target_column
+if TARGET_COLUMN not in INPUT_STUDY_FEATURES:
+    parser.error(f'--target_column {TARGET_COLUMN!r} must be one of --input_study_features '
+                 f'{INPUT_STUDY_FEATURES}')
 PRETRAINED_MEAN_FUNCTION = parser.parse_args().pretrained_mean_function
 
 def objective(trial):
@@ -68,14 +72,14 @@ def objective(trial):
                                                   end_date = DATES_END_STUDY)
     print(f"Fetching data for symbols: {SYMBOLS} from {DATES_START_STUDY} to {DATES_END_STUDY} with frequency {interval}")
     preprocessor = DataPreprocessor()
-    processed_data = preprocessor.prepare_features(crypto_raw_data, target_col='Log_Returns', drop_bad_values = False)
+    processed_data = preprocessor.prepare_features(crypto_raw_data, target_col=TARGET_COLUMN, drop_bad_values = False)
 
     processed_data = preprocessor.scale_features(processed_data.set_index(['Date', 'Symbol'])[INPUT_STUDY_FEATURES].dropna(), 
                                                  scaler = 'minmax')
     # Build training and validation splits here from the API-fetched dataframe.
     lstm_data = preprocessor.prepare_lstm_data(processed_data.reset_index(), symbols = SYMBOLS,
                                                sequence_length = best_params_mean["lstm_shape_lag"],
-                                               target_col = 'Log_Returns',
+                                               target_col = TARGET_COLUMN,
                                                prediction_horizon=1,
                                                date_splits =  {
                                                    'train': config_dates['train'],
@@ -120,10 +124,7 @@ def objective(trial):
     ).float()
     base_kernel = MaternKernel() + PeriodicKernel()
     if PRETRAINED_MEAN_FUNCTION is not None:
-        mean_function = LSTMPreTrainedMeanFunction(
-            pretrained_model=mean_function, 
-            device=torch.device(DEVICE)
-            )
+        # mean_function was already wrapped in LSTMPreTrainedMeanFunction above.
         inferential_model = LatentSVGP(
             inducing_points = feature_extractor(inducing_points.float()),
             base_kernel = base_kernel,

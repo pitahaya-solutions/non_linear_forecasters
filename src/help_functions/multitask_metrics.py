@@ -2,6 +2,7 @@
 
 import numpy as np
 import pandas as pd
+from sklearn.metrics import mean_absolute_error
 
 from src.data_preprocessor import calendar_end
 
@@ -20,14 +21,16 @@ def training_mean_close(data, symbols, train_dates):
     return means
 
 
-def multitask_price_mae(prices, training_means):
+def multitask_price_mae(prices, training_means, prediction_col='mean', actual_col='actual'):
     """Return per-symbol raw and training-mean-normalized Close MAE."""
     if prices.empty:
         raise ValueError('No validation price predictions')
-    values = prices[['mean', 'actual']].to_numpy()
+    values = prices[[prediction_col, actual_col]].to_numpy()
     if not np.isfinite(values).all():
         raise ValueError('Validation prices must be finite')
-    raw_mae = (prices['mean'] - prices['actual']).abs().groupby(level='symbol').mean()
+    raw_mae = prices.groupby(level='symbol').apply(
+        lambda group: mean_absolute_error(group[actual_col], group[prediction_col])
+    )
     if not training_means.index.is_unique:
         raise ValueError('Training Close means must have unique symbols')
     if set(raw_mae.index) != set(training_means.index):

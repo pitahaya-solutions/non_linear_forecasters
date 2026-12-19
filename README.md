@@ -153,17 +153,46 @@ batches are empty, so newer listings can contribute later history. This may
 require additional API requests for symbols without data.
 
 The multi-task Optuna search accepts symbol names via `--symbols`. It fits its
-feature scaler on training dates only, and minimizes the mean across symbols of
+input-feature and target scalers separately on training dates only. The model
+uses the features supplied by `--input_study_features`; Close is kept separately
+for converting log-return forecasts to prices and need not be an input.
+Sequences must have consecutive hourly timestamps. Forecasts include target
+mean and interval bounds; price forecasts identify both the median and mean.
+The search minimizes the mean across symbols of
 validation Close MAE divided by each symbol's mean training Close. Raw and
 normalized per-symbol validation MAEs and the training means are logged and
 stored in trial user attributes. Each epoch's aggregate and per-symbol
 validation MAEs are logged and stored in the `validation_mae_by_epoch` trial
-user attribute after training completes (epoch numbers start at 1). Both checkpoint selection and trial ranking
-use this normalized metric. The calendar date ranges remain those in
-`validation/healthy_dates.json`. The new study name ends in
-`_mean_close_mae_v1`; create it with `src.study_start_multitask_lstmgp`
-using the same symbols, target, and storage before running the trial script.
-Its values are not comparable with the previous raw-MAE study.
+user attribute after training completes (epoch numbers start at 1). For log
+returns, price MAE uses the median price forecast. Both checkpoint selection and
+trial ranking use this normalized metric. The calendar date ranges remain those
+in `validation/healthy_dates.json`. The starter and trial script currently use
+different study names; check their names and storage before running them.
+Changed inputs or sequence filtering can make trials incomparable with earlier
+ones; use a separate study when comparing the revised pipeline.
+
+For recursive forecasts with a fitted multi-task model, use
+`recursive_multitask_forecast` from `src.help_functions.multisymbol_recursive_predictor`.
+Pass the trained model and likelihood, the fitted feature and target scalers,
+and raw feature histories indexed by consecutive hourly timestamps:
+
+```python
+forecasts = recursive_multitask_forecast(
+    model, likelihood, histories, symbols, feature_scaler, target_scaler,
+    feature_names, horizon=24, target='Log_Returns',
+    initial_close={'BTCUSDT': btc_close, 'ETHUSDT': eth_close},
+    future_covariates=future_covariates,
+)
+```
+
+`symbols` must match training order. Each history has the same dates and input
+columns. `initial_close` supplies the last observed Close separately; it is
+optional for target-only log-return predictions unless Close must be fed back
+as an input. Supply future covariates per symbol for input features not derived
+from the forecast, starting at the first forecast hour; the final step does not
+need them. The output is indexed by date and symbol. Intervals are conditional
+one-step intervals along the recursive point path, not multi-step intervals.
+The Optuna script does not invoke this function or save the fitted scalers.
 
 Run a VAR baseline on the same group:
 

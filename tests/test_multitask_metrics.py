@@ -63,6 +63,7 @@ def test_objective_uses_normalized_close_mae_for_selection_and_trial(monkeypatch
     monkeypatch.setattr(module, 'TASK_NUMBER', 2)
     monkeypatch.setattr(module, 'DEVICE', 'cpu')
     monkeypatch.setattr(module, 'TARGET_COLUMN', 'Close')
+    monkeypatch.setattr(module, 'INPUT_STUDY_FEATURES', ['Volume'])
     monkeypatch.setattr(module, 'config_dates', {
         'train': {'start': '2024-01-01', 'end': '2024-01-01'},
         'validation': {'start': '2024-01-02', 'end': '2024-01-02'},
@@ -70,7 +71,10 @@ def test_objective_uses_normalized_close_mae_for_selection_and_trial(monkeypatch
     })
     dates = pd.date_range('2024-01-01', periods=72, freq='h')
     data = pd.concat([
-        pd.DataFrame({'Date': dates, 'Symbol': symbol, 'Close': base + np.arange(72)})
+        pd.DataFrame({
+            'Date': dates, 'Symbol': symbol, 'Close': base + np.arange(72),
+            'Volume': base * 2 + np.arange(72),
+        })
         for symbol, base in [('BTC', 1000), ('ETH', 10)]
     ], ignore_index=True)
 
@@ -86,6 +90,7 @@ def test_objective_uses_normalized_close_mae_for_selection_and_trial(monkeypatch
     captured = {}
 
     def fake_train(model, train_data, val_data, likelihood, validation_metric, **kwargs):
+        assert train_data.tensors[0].shape[-1] == 2
         actual = val_data.tensors[1]
         mean = actual + torch.tensor([0.01, 0.02])
         captured['mean'] = mean
@@ -133,3 +138,61 @@ def test_objective_uses_normalized_close_mae_for_selection_and_trial(monkeypatch
     assert history[1]['symbols']['BTC']['normalized_mae'] == pytest.approx(10.13 / 1011.5, rel=1e-5)
     assert 'Epoch 1 validation BTC: Close MAE=' in caplog.text
     assert 'Epoch 2 validation ETH: Close MAE=' in caplog.text
+
+
+def test_log_return_objective_uses_separate_price_context_and_excludes_gaps(monkeypatch):
+    monkeypatch.setattr(sys, 'argv', ['trial', '--symbols', 'BTC', 'ETH', '--device', 'cpu'])
+    module = importlib.import_module('src.optuna_trial_multi_task_hourly')
+    monkeypatch.setattr(module, 'SYMBOLS', ['BTC', 'ETH'])
+    monkeypatch.setattr(module, 'TASK_NUMBER', 2)
+    monkeypatch.setattr(module, 'DEVICE', 'cpu')
+    monkeypatch.setattr(module, 'TARGET_COLUMN', 'Log_Returns')
+    monkeypatch.setattr(module, 'INPUT_STUDY_FEATURES', ['Volume'])
+    monkeypatch.setattr(module, 'config_dates', {
+        'train': {'start': '2024-01-01', 'end': '2024-01-01'},
+        'validation': {'start': '2024-01-02', 'end': '2024-01-02'},
+        'test': {'start': '2024-01-03', 'end': '2024-01-03'},
+    })
+    dates = pd.date_range('2024-01-01', periods=72, freq='h')
+    data = pd.concat([
+        pd.DataFrame({
+            'Date': dates, 'Symbol': symbol, 'Close': base + np.arange(72),
+            'Volume': base * 2 + np.arange(72),
+        })
+        for symbol, base in [('BTC', 1000), ('ETH', 10)]
+    ], ignore_index=True)
+    data = data.loc[~((data['Date'] == pd.Timestamp('2024-01-02 10:00')) &
+                      (data['Symbol'] == 'ETH'))].copy()
+    data['Log_Returns'] = data.groupby('Symbol')['Close'].transform(lambda x: np.log(x).diff())
+
+    class Collector:
+        def fetch_crypto_data(self, **kwargs):
+            return data.copy()
+
+    monkeypatch.setattr(module, 'BinanceDataCollector', Collector)
+    monkeypatch.setattr(module.DataPreprocessor, 'prepare_features', lambda self, frame, **kwargs: frame)
+    captured = {}
+
+    def fake_train(model, train_data, val_data, likelihood, validation_metric, **kwargs):
+        assert train_data.tensors[0].shape[-1] == 2
+        assert len(val_data) == 18
+        captured['mean'] = val_data.tensors[1]
+        score = validation_metric(captured['mean'])
+        return model, likelihood, {}, {'best_selection_metric': score}
+
+    monkeypatch.setattr(module, 'train_with_gp', fake_train)
+    monkeypatch.setattr(
+        module, 'predict_with_trained_model',
+        lambda model, likelihood, X_test: (captured['mean'], torch.zeros_like(captured['mean'])),
+    )
+    trial = optuna.trial.FixedTrial({
+        'lstm_shape_lag': 5, 'lstm_hidden_size': 3, 'latent_dimensions': 1,
+        'batch_size': 16, 'num_layers': 1, 'dropout': 0.0,
+        'starting_learning_rate': 0.001, 'max_epochs_per_cycle': 10,
+        'inducing_points': 50,
+    })
+
+    # The trial casts validation targets to float32, so rounding is amplified by the
+    # price level (BTC ~1000): allow float32-sized error, not exact zero.
+    assert module.objective(trial) == pytest.approx(0.0, abs=1e-6)
+    assert trial.user_attrs['validation_mae_by_symbol'] == pytest.approx({'BTC': 0, 'ETH': 0}, abs=1e-3)

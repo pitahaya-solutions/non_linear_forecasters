@@ -12,7 +12,7 @@ SYMBOLS = parser.parse_args().symbols
 TARGET = parser.parse_args().target
 
 
-study_name = f'lstm_cryptoraw_study_PeriodicMaternKernel_1h_{SYMBOLS}_{TARGET}_mean_close_mae_v1'
+study_name = f'lstm_cryptoraw_study_PeriodicMaternKernel_1h_{SYMBOLS}_{TARGET}'
 storage_name = parser.parse_args().storage
 
 

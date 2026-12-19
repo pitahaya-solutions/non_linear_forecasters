@@ -17,15 +17,8 @@ hidden_size = 2
 base_kernel = RBFKernel(batch_shape=torch.Size([num_latents])) \
     + PeriodicKernel(batch_shape=torch.Size([num_latents]))
 
-@pytest.mark.xfail(
-    strict=True,
-    reason=(
-        "MultiTaskLatenSVGP needs its LMC variational batch shape and forward "
-        "attributes repaired before it can emit a multitask distribution."
-    ),
-)
-
-def test_fetch_multitask():
+def fetch_multitask_data():
+    """Download hourly data for the multitask model test (needs Binance access)."""
     collector = BinanceDataCollector()
     symbols = ['BTCUSDT', 'ETHUSDT', 'TRXUSDT']
     interval = '1h'
@@ -36,7 +29,7 @@ def test_fetch_multitask():
 
 def test_multitask_model():
     """Construct the multitask SVGP and run a forward pass on embeddings."""
-    data_use = test_fetch_multitask()
+    data_use = fetch_multitask_data()
     preprocessor = DataPreprocessor()
     lstm_sequences = preprocessor.prepare_lstm_data(
         data_use[['Date', 'Symbol', 'Close']], 
