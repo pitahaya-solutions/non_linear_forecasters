@@ -218,6 +218,33 @@ exponentiated return point forecasts are conditional medians, not bias-adjusted
 expected prices. Variance assumes Gaussian innovations and fixed fitted
 parameters. Statistical tests do not certify the model's assumptions.
 
+## XGBoost quantile baseline
+
+A tabular baseline that forecasts price intervals without a neural network.
+For each horizon `h` and symbol, XGBoost's native quantile regression
+(`reg:quantileerror`) fits one model that returns the lower, median and upper
+quantile of the `h`-step log return `log(Close[t+h] / Close[t])`; prices are
+`Close[t] * exp(return)`. Features come only from history (return lags, trailing
+mean/std, optional Volume/Count, hour and weekday), returns across missing bars
+are dropped, and splits use the forecast timestamp with whole end days included.
+
+By default the interval is calibrated on the validation period with split
+conformal prediction (CQR); pass `--no-conformal` for the raw quantile band.
+These are prediction intervals for the future price, not confidence intervals
+for a parameter. Early stopping uses only the tail of the training period.
+
+```bash
+python -m src.train_xgboost --symbols BTCUSDT ETHUSDT --interval 1h --horizons 1 3 6 12 24
+```
+
+The horizon is chosen on validation only: the longest listed horizon that beats
+the persistence forecast (last Close) at every shorter listed horizon. Test
+results are reported at that horizon but never used to choose it. Output goes to
+`artifacts/xgboost/` (`horizon_summary.csv`, `by_symbol.csv`, `best_horizon.json`,
+predictions as parquet, and the fitted models). `by_symbol.csv` has price MAE,
+persistence MAE, MAPE, skill (`1 - MAE / persistence MAE`), direction accuracy,
+the share of actual up-moves, interval coverage and mean interval width.
+
 ## Data and outputs
 
 The Binance collector accepts symbols such as `BTC-USD` and converts them to the format used by the exchange. The stock collector uses Yahoo Finance tickers. Both return the common OHLCV-style schema consumed by `DataPreprocessor`.

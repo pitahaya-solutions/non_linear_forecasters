@@ -16,3 +16,4 @@ timesfm[xreg]==3.0.2
 jax==0.4.38
 jaxlib==0.4.38
 yfinance>=0.2.40,<1.0.0
+xgboost>=2.0.0,<4.0.0
