@@ -1,19 +1,31 @@
+# Python and tooling
+__pycache__/
 *.pyc
+.pytest_cache/
+.venv/
+.python-version
+.vscode/
+.DS_Store
+
+# Generated outputs and local run state (never committed)
+artifacts/
+checkpoints/
+_plots/
 _non_commit_garbage/
 *.pt
+*.joblib
 *.parquet
-*.pbs
 *.csv
+*.db
 *.err
 *.out
-*.db
-_plots/
-.python-version
+*.pbs
 *.png
-.venv/
 *.html
-*.json
 *.pdf
-artifacts/
-best_trial_params.json
-*.joblib
+
+# JSON is ignored by default (study parameters, metrics, caches); the files that
+# the code needs in order to run are listed as exceptions.
+*.json
+!optuna_best_attributes.json
+!validation/healthy_dates.json

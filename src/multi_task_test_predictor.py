@@ -27,7 +27,7 @@ def main():
     parser.add_argument('--horizon', type=int, default=None,
                         help='Overrides best_horizon.json from the validation search')
     parser.add_argument('--best_horizon_file',
-                        default='validation/horizon_search/best_horizon.json')
+                        default='artifacts/multitask/best_horizon.json')
     args = parser.parse_args()
     logging.basicConfig(level=logging.INFO)
 

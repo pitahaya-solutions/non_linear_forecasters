@@ -1,0 +1,1 @@
+{"lstm_shape_lag": 149, "lstm_hidden_size": 8, "latent_dimensions": 5, "batch_size": 355, "num_layers": 12, "dropout": 0.40721961152796804, "starting_learning_rate": 0.005296589313509661, "max_epochs_per_cycle": 770, "inducing_points": 903}

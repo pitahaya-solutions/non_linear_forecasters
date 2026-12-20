@@ -21,26 +21,67 @@ The Gaussian-process model is sparse and variational, so it can work with learne
 
 ## Repository layout
 
+Scripts run from the repository root, as modules (`python -m src.<name>`); many
+read their inputs by relative path, so keep the root as the working directory.
+
 ```
 .
-├── main.py                         # Train or run the LSTM + GP workflow
-├── crypto_screener.py               # Simple crypto screening utility
+├── main.py                           # Single-symbol LSTM + GP training and prediction
+├── crypto_screener.py                # Rank liquid Binance USDT spot pairs
 ├── requirements.txt
+├── optuna_best_attributes.json       # Hyperparameters read by the multi-task trainer
 ├── src/
-│   ├── binance_data_collector.py    # Binance OHLCV collection
-│   ├── stock_data_collector.py      # Yahoo Finance OHLCV collection
-│   ├── data_preprocessor.py         # Features, scaling, and sequence creation
-│   ├── lstm_model.py                # LSTM models
-│   ├── gpytorch_model.py            # Sparse variational GP models
-│   ├── deep_kernel.py               # LSTM feature extractors for the GP
-│   ├── training_functions.py         # Training and evaluation helpers
+│   │  # Data
+│   ├── binance_data_collector.py     # Binance OHLCV collection
+│   ├── stock_data_collector.py       # Yahoo Finance OHLCV collection
+│   ├── data_preprocessor.py          # Features, scaling, and sequence creation
+│   ├── healthy_dates_finder.py       # Build validation/healthy_dates.json from complete days
+│   │  # Models
+│   ├── lstm_model.py                 # LSTM models
+│   ├── gpytorch_model.py             # Sparse variational GP models (single and multi-task)
+│   ├── deep_kernel.py                # LSTM feature extractors for the GP
+│   ├── mean_functions.py             # LSTM mean functions for the GP
+│   ├── hourly_gp_model.py            # Hourly GP builder
+│   ├── classical_models.py           # ARIMA, GARCH and other classical models
+│   ├── xgboost_timeseries.py         # XGBoost quantile features, intervals, evaluation
 │   ├── timefm_functions.py           # TimeFM setup and forecasting helpers
-│   ├── optuna_trial_*.py            # Hyperparameter-search entry points
-│   └── study_start*.py               # Optuna study setup scripts
-├── validation/                      # Date splits used by the experiments
-├── tests/                           # Tests and exploratory test notebooks
-└── *.ipynb                          # Analysis and plotting notebooks
+│   │  # Training and evaluation
+│   ├── training_functions.py         # Training and evaluation helpers
+│   ├── multi_task_trainer.py         # Train the multi-task LSTM + GP model
+│   ├── multi_task_horizon_search.py  # Validation forecasts and horizon search (multi-task)
+│   ├── multi_task_test_predictor.py  # Test forecasts at the validation-chosen horizon
+│   ├── train_xgboost.py              # Train and evaluate the XGBoost quantile baseline
+│   ├── best_value_lstm_trainer.py    # Train the best LSTM-only model
+│   ├── predict_best_lstm.py          # Predictions from the best LSTM-only model
+│   ├── hourly_paired_search.py       # Paired hourly feature search
+│   │  # Hyperparameter search
+│   ├── optuna_trial_*.py             # Optuna trial functions (one per model family)
+│   ├── study_start*.py               # Create the matching Optuna studies
+│   ├── study_mean_function.py        # Study for the LSTM mean function
+│   ├── classical_model_search.py     # Assumption-aware search for classical models
+│   ├── calculate_huber_delta.py      # Huber delta from LSTM predictions
+│   │  # Multi-task screening
+│   ├── multitask_screener.py         # Pick a correlated group of hourly series
+│   └── help_functions/
+│       ├── predictor.py              # Prediction, unscaling, price conversion
+│       ├── multisymbol_recursive_predictor.py  # Recursive multi-step forecasts
+│       ├── multitask_metrics.py      # Price MAE for multi-task forecasts
+│       └── seasonal_period_searchers.py        # Seasonal period search
+├── validation/
+│   ├── healthy_dates.json            # Train/validation/test calendar splits
+│   └── create_healthy_validation_dataset.ipynb  # Older notebook version of the date finder
+├── tests/                            # Tests and exploratory test notebooks
+├── plotter.ipynb, plotting_hyperparameters*.ipynb   # Analysis and plotting notebooks
+└── artifacts/                        # Generated outputs (git-ignored), e.g. artifacts/multitask/,
+                                      # artifacts/xgboost/, artifacts/earlier_runs/
 ```
+
+Generated files (Optuna `*.db`, Parquet, CSV, plots, checkpoints) are git-ignored.
+The exceptions that are tracked are `optuna_best_attributes.json` and
+`validation/healthy_dates.json`. Because scripts and notebooks load several root
+files by name (the Optuna databases, `lstm_only_best_params.json`,
+`best_trial_params_1h.json`, `best_lstm_predictions_*.parquet`), do not move them
+without updating those references.
 
 ## Setup
 
@@ -217,6 +258,25 @@ symbol and step; `metrics.json` contains validation and test errors. The
 exponentiated return point forecasts are conditional medians, not bias-adjusted
 expected prices. Variance assumes Gaussian innovations and fixed fitted
 parameters. Statistical tests do not certify the model's assumptions.
+
+## Multi-task evaluation
+
+After training with `src.multi_task_trainer`, evaluate the checkpoint in two steps.
+The first script rolls the model forward over the validation period for horizons
+1 to `--max_horizon`, reports price MAE, MAPE, skill against the persistence
+forecast (`1 - MAE / persistence MAE`) and direction accuracy per symbol, and picks
+the longest horizon that beats persistence. The second script predicts the test
+period at that horizon; the test set is never used to choose it.
+
+```bash
+python -m src.multi_task_horizon_search --symbols BTCUSDT ETHUSDT --frequency 1h --target_col Close --input_study_features Close --max_horizon 48
+python -m src.multi_task_test_predictor --symbols BTCUSDT ETHUSDT --frequency 1h --target_col Close --input_study_features Close
+```
+
+The arguments must match the trainer's. The trainer only supports target-only
+inputs (`--input_study_features` equal to `--target_col`). Results go to
+`artifacts/multitask/` (`--output_dir`). Build the date splits with
+`python -m src.healthy_dates_finder --symbols BTCUSDT ETHUSDT --frequency 1h --overwrite`.
 
 ## XGBoost quantile baseline
 

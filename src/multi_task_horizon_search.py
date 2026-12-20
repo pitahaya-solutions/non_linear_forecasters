@@ -48,7 +48,7 @@ def build_parser(description):
     parser.add_argument('--dates', default='validation/healthy_dates.json')
     parser.add_argument('--batch_size', type=int, default=256)
     parser.add_argument('--confidence', type=float, default=0.95)
-    parser.add_argument('--output_dir', default='validation/horizon_search')
+    parser.add_argument('--output_dir', default='artifacts/multitask')
     return parser
 
 
