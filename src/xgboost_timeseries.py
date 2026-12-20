@@ -11,10 +11,17 @@ one model returns the lower, median and upper quantiles. Optionally the band is
 widened or narrowed by split conformal calibration (conformalized quantile
 regression) on a held-out validation period. These are *prediction* intervals
 for the future price, not confidence intervals for a model parameter.
+
+Note: torch and xgboost each ship an OpenMP runtime, and on macOS using both in
+one process can crash with a segmentation fault (in xgboost if torch was imported
+first, in torch's linear algebra if xgboost was). Import order cannot fix it, so
+models are fitted single-threaded when torch is already loaded; pass ``n_jobs``
+explicitly to override.
 """
 
 from __future__ import annotations
 
+import sys
 from dataclasses import dataclass, field
 from typing import Mapping, Optional, Sequence
 
@@ -228,7 +235,9 @@ def fit_quantile_forecaster(
         "quantile_alpha": np.asarray(quantile_levels(confidence)),
         "tree_method": "hist", "n_estimators": 1000, "learning_rate": 0.03,
         "max_depth": 4, "subsample": 0.8, "colsample_bytree": 0.8,
-        "random_state": random_state, "n_jobs": -1,
+        "random_state": random_state,
+        # See the module note: multi-threaded xgboost can crash next to torch.
+        "n_jobs": 1 if "torch" in sys.modules else -1,
     }
     params.update(model_params)
     rounds = params.pop("early_stopping_rounds", 50)
